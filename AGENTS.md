@@ -35,3 +35,24 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Map
+
+- `src/main.rs`: the command line. It must never exit with 0 without having done something.
+- `tests/cli.rs`: runs the built binary.
+- `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
+
+## Next
+
+From tinkworks/mek#466, in this order:
+
+1. The report a test writes: JSON with a name, a value, a unit, whether lower or higher is better, and the machine. No
+   report, or one that can't be read, is exit code 2.
+2. `compare`: several runs of a change against several of main, alternating. Report the median, the spread and whether
+   the difference is larger than main's own noise. Property test: two samples of one distribution are rarely "changed",
+   at a stated rate.
+3. Refuse to compare runs from different kinds of machine.
+4. `run`: run the named tests a number of times in the release profile, and collect their reports.
+5. Counts: allocations, and instructions where the machine allows reading them.
+6. Limits per metric, off by default. Then `bench()` in mek, which gives it a quiet machine of a fixed size, then
+   releases.
