@@ -1,0 +1,271 @@
+//! `compare`: several runs of a change against several of main.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::PathBuf;
+
+use crate::report::{Better, Machine, Report};
+use crate::stats::{self, Decision, MAX_RUNS, Samples, Verdict};
+
+/// Why there is no comparison, and the exit code that says so.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No answer: input missing, unreadable, broken or too large, or nothing to compare.
+    NoAnswer(String),
+    /// The runs were taken on different kinds of machine.
+    OtherMachine(String),
+}
+
+impl Failure {
+    pub(crate) fn code(&self) -> u8 {
+        match self {
+            Self::NoAnswer(_) => 2,
+            Self::OtherMachine(_) => 3,
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        let (Self::NoAnswer(m) | Self::OtherMachine(m)) = self;
+        m
+    }
+}
+
+/// A report and the file it was read from.
+pub(crate) type Run = (PathBuf, Report);
+
+struct Side {
+    name: &'static str,
+    runs: Vec<Run>,
+}
+
+/// Reads the reports at `paths`, after checking how many there are, so that a long list is not read.
+pub(crate) fn read_runs(name: &str, paths: &[PathBuf]) -> Result<Vec<Run>, Failure> {
+    check_count(name, paths.len())?;
+    paths.iter().map(|path| Report::read(path).map(|r| (path.clone(), r))).collect::<Result<_, _>>().map_err(Failure::NoAnswer)
+}
+
+fn check_count(name: &str, count: usize) -> Result<(), Failure> {
+    if count == 0 {
+        return Err(Failure::NoAnswer(format!("no report of {name}: nothing to compare")));
+    }
+    if count > MAX_RUNS {
+        return Err(Failure::NoAnswer(format!("{count} reports of {name}, at most {MAX_RUNS}")));
+    }
+    Ok(())
+}
+
+/// All the values of one metric.
+struct Series {
+    unit: String,
+    better: Better,
+    main: Vec<f64>,
+    change: Vec<f64>,
+}
+
+fn check_one_kind(main: &Side, change: &Side) -> Result<Machine, Failure> {
+    let first = &main.runs[0];
+    for side in [main, change] {
+        for (path, report) in &side.runs {
+            let differences = first.1.machine.differences(&report.machine);
+            if !differences.is_empty() {
+                return Err(Failure::OtherMachine(format!(
+                    "{} (main) and {} ({}) were not taken on one kind of machine: they differ in {}. \
+                     A kind is made of {}",
+                    first.0.display(),
+                    path.display(),
+                    side.name,
+                    differences.join(", "),
+                    Machine::KIND_FIELDS,
+                )));
+            }
+        }
+    }
+    Ok(first.1.machine.clone())
+}
+
+fn collect(main: &Side, change: &Side) -> Result<BTreeMap<String, Series>, Failure> {
+    let mut series: BTreeMap<String, Series> = BTreeMap::new();
+    for (side, is_main) in [(main, true), (change, false)] {
+        for (path, report) in &side.runs {
+            for metric in &report.metrics {
+                let entry = series.entry(metric.name.clone()).or_insert_with(|| Series {
+                    unit: metric.unit.clone(),
+                    better: metric.better,
+                    main: Vec::new(),
+                    change: Vec::new(),
+                });
+                if entry.unit != metric.unit || entry.better != metric.better {
+                    return Err(Failure::NoAnswer(format!(
+                        "{}: metric {:?} is in {} ({}, {} is better) elsewhere and in {} ({}, {} is better) here",
+                        path.display(),
+                        metric.name,
+                        entry.unit,
+                        entry.unit,
+                        entry.better.as_str(),
+                        metric.unit,
+                        metric.unit,
+                        metric.better.as_str(),
+                    )));
+                }
+                if is_main { &mut entry.main } else { &mut entry.change }.push(metric.value);
+            }
+        }
+    }
+    Ok(series)
+}
+
+/// Compares the runs and returns the report to print.
+pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failure> {
+    check_count("main", main.len())?;
+    check_count("the change", change.len())?;
+    let main = Side { name: "main", runs: main };
+    let change = Side { name: "the change", runs: change };
+    let machine = check_one_kind(&main, &change)?;
+    let series = collect(&main, &change)?;
+
+    let both: Vec<(&String, &Series)> = series.iter().filter(|(_, s)| !s.main.is_empty() && !s.change.is_empty()).collect();
+    if both.is_empty() {
+        return Err(Failure::NoAnswer("no metric is in the reports of both main and the change: nothing to compare".into()));
+    }
+    let samples: Vec<Samples> = both.iter().map(|(_, s)| Samples { main: &s.main, change: &s.change, better: s.better }).collect();
+    let decisions = stats::decide(&samples);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{} runs of main, {} of the change, on {}", main.runs.len(), change.runs.len(), machine.describe());
+    let _ = writeln!(out, "median ±spread (median absolute deviation) of the runs; faster and slower mean better and worse");
+    let mut counts = [0_usize; 5];
+    for (name, s) in &series {
+        let (Some(i), n_main, n_change) = (both.iter().position(|(n, _)| n == &name), s.main.len(), s.change.len()) else {
+            let (only, n) = if s.main.is_empty() { ("the change", s.change.len()) } else { ("main", s.main.len()) };
+            counts[4] += 1;
+            let _ = writeln!(out, "{name}: NOT COMPARED, only in the reports of {only} ({n} runs)");
+            continue;
+        };
+        let Decision { verdict, main: m, change: c } = decisions[i];
+        counts[verdict as usize] += 1;
+        let unit = &s.unit;
+        let percent = if m.median == 0.0 { String::new() } else { format!(", {:+.1}%", (c.median - m.median) / m.median.abs() * 100.0) };
+        let _ = writeln!(
+            out,
+            "{name}: {} ({unit}, {} is better): main {} ±{} (n={n_main}), change {} ±{} (n={n_change}){percent}",
+            verdict.as_str().to_uppercase(),
+            s.better.as_str(),
+            number(m.median),
+            number(m.spread),
+            number(c.median),
+            number(c.spread),
+        );
+        if verdict == Verdict::CantTell {
+            let need = match stats::runs_needed(both.len()) {
+                Some(runs) => format!("at least {runs} runs of each"),
+                None => format!("more than {MAX_RUNS} runs of each"),
+            };
+            let _ = writeln!(out, "    too few runs to tell whether it changed: comparing {} metrics, it takes {need}", both.len());
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} faster, {} slower, {} no real difference, {} can't tell, {} not compared",
+        counts[Verdict::Faster as usize],
+        counts[Verdict::Slower as usize],
+        counts[Verdict::NoRealDifference as usize],
+        counts[Verdict::CantTell as usize],
+        counts[4],
+    );
+    Ok(out)
+}
+
+fn number(value: f64) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(file: &str, cpus: u32, metrics: &str) -> Run {
+        let text = format!(
+            r#"{{"version":1,"machine":{{"os":"linux","arch":"x86_64","cpu":"T","cpus":{cpus},"memory_gib":8}},"metrics":[{metrics}]}}"#
+        );
+        (PathBuf::from(file), Report::parse(text.as_bytes()).expect("report"))
+    }
+
+    fn timing(name: &str, value: f64) -> String {
+        format!(r#"{{"name":"{name}","value":{value},"unit":"ms","better":"lower"}}"#)
+    }
+
+    fn runs(prefix: &str, values: &[f64]) -> Vec<Run> {
+        values.iter().enumerate().map(|(i, v)| run(&format!("{prefix}{i}.json"), 4, &timing("parse", *v))).collect()
+    }
+
+    #[test]
+    fn reports_a_slowdown() {
+        let main = runs("main", &[100.0, 101.0, 99.0, 100.5, 99.5]);
+        let change = runs("change", &[110.0, 111.0, 109.0, 110.5, 109.5]);
+        let out = compare(main, change).expect("compare");
+        assert!(out.contains("parse: SLOWER (ms, lower is better): main 100 ±0.5 (n=5), change 110 ±0.5 (n=5), +10.0%"), "{out}");
+        assert!(out.contains("1 slower"));
+    }
+
+    #[test]
+    fn too_few_runs_say_so_and_not_no_change() {
+        let out = compare(runs("main", &[100.0, 100.0]), runs("change", &[100.0, 100.0])).expect("compare");
+        assert!(out.contains("CAN'T TELL"), "{out}");
+        assert!(out.contains("at least 4 runs"));
+        assert!(out.contains("1 can't tell"));
+        assert!(!out.contains("NO REAL DIFFERENCE"));
+    }
+
+    #[test]
+    fn names_a_metric_that_is_on_one_side_only() {
+        let with = |only: &'static str| -> Vec<Run> {
+            (0..5)
+                .map(|i| run(&format!("{only}{i}.json"), 4, &format!("{},{}", timing("parse", 100.0 + f64::from(i)), timing(only, 1.0))))
+                .collect()
+        };
+        let out = compare(with("only_main"), with("only_change")).expect("compare");
+        assert!(out.contains("only_main: NOT COMPARED, only in the reports of main (5 runs)"), "{out}");
+        assert!(out.contains("only_change: NOT COMPARED, only in the reports of the change (5 runs)"), "{out}");
+        assert!(out.contains("2 not compared"));
+    }
+
+    #[test]
+    fn nothing_in_common_is_no_answer() {
+        let a = vec![run("a.json", 4, &timing("a", 1.0))];
+        let b = vec![run("b.json", 4, &timing("b", 1.0))];
+        let failure = compare(a, b).expect_err("nothing to compare");
+        assert_eq!(failure.code(), 2);
+        assert!(failure.message().contains("no metric is in the reports of both"));
+    }
+
+    #[test]
+    fn different_machines_are_refused_with_their_own_code() {
+        let main = || vec![run("main.json", 4, &timing("parse", 1.0))];
+        let failure = compare(main(), vec![run("change.json", 8, &timing("parse", 1.0))]).expect_err("two kinds");
+        assert_eq!(failure.code(), 3);
+        assert!(failure.message().contains("cpus (4 vs 8)"), "{}", failure.message());
+        assert!(failure.message().contains(Machine::KIND_FIELDS));
+        // Two kinds within one side are refused as well.
+        let mixed = vec![run("a.json", 4, &timing("parse", 1.0)), run("b.json", 8, &timing("parse", 1.0))];
+        assert_eq!(compare(mixed, main()).expect_err("mixed").code(), 3);
+    }
+
+    #[test]
+    fn two_units_for_one_name_are_refused() {
+        let main = vec![run("main.json", 4, &timing("parse", 1.0))];
+        let change = vec![run("change.json", 4, r#"{"name":"parse","value":1,"unit":"s","better":"lower"}"#)];
+        let failure = compare(main, change).expect_err("two units");
+        assert_eq!(failure.code(), 2);
+        assert!(failure.message().contains("\"parse\""));
+    }
+
+    #[test]
+    fn no_report_or_too_many_is_no_answer() {
+        let one = || run("one.json", 4, &timing("parse", 1.0));
+        assert_eq!(compare(Vec::new(), vec![one()]).expect_err("none").code(), 2);
+        assert_eq!(compare(vec![one()], Vec::new()).expect_err("none").code(), 2);
+        let many: Vec<Run> = (0..=MAX_RUNS).map(|_| one()).collect();
+        assert!(compare(many, vec![one()]).expect_err("too many").message().contains("at most"));
+    }
+}

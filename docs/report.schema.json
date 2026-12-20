@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "perf-report report, version 1",
+  "description": "One run of a project's tests: the numbers it measured and the machine it ran on. perf-report also refuses what a schema can't say: a negative value in a time unit (ns, us, ms, s), a metric name used twice in one report, one name with two units or two directions across the reports compared, and a file larger than 1 MiB.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "machine", "metrics"],
+  "properties": {
+    "version": { "const": 1 },
+    "machine": {
+      "description": "os, arch, cpu, cpus and memory_gib make the kind of machine. Reports from different kinds are not compared. label is free text and not part of the kind.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "cpu", "cpus", "memory_gib"],
+      "properties": {
+        "os": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "arch": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "cpu": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "cpus": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "memory_gib": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "label": { "type": "string" }
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "unit", "better"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "value": { "type": "number" },
+          "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "better": { "enum": ["lower", "higher"] }
+        }
+      }
+    }
+  }
+}

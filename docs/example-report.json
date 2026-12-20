@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "machine": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "Example CPU 3.0 GHz",
+    "cpus": 8,
+    "memory_gib": 32,
+    "label": "runner 7"
+  },
+  "metrics": [
+    { "name": "parse_large_file", "value": 12.4, "unit": "ms", "better": "lower" },
+    { "name": "frames_per_second", "value": 59.8, "unit": "fps", "better": "higher" }
+  ]
+}
