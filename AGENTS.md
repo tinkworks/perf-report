@@ -40,7 +40,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 - `src/main.rs`: the command line. It must never exit with 0 without having done something.
 - `src/report.rs`: reads and checks a report. `docs/report.schema.json` says the same, and a test keeps them in step.
-- `src/compare.rs`: `compare`: reads the sides, refuses mixed machines and units, prints the verdicts. Exit codes are in the README.
+- `src/compare.rs`: `compare`: reads the sides, refuses mixed machines and units and one file twice, prints the verdicts. Exit codes are in the README.
 - `src/stats.rs`: the rule that decides (exact rank test, Holm, smallest effect) and its rate tests. The reasons are in
   `docs/statistics.md`; change them together.
 - `tests/cli.rs`: runs the built binary.

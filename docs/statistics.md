@@ -24,9 +24,15 @@
 The rank test is exact: it counts how many of all the ways to deal the pooled runs into a main group and a change
 group have a rank sum as far from the middle as the real one. That count is the p-value, as a fraction of two whole
 numbers. Ties get the mean of their ranks (doubled, to stay whole). It assumes only that the runs are exchangeable if
-nothing changed. It uses ranks, so an outlier counts as one rank however far out it is. There is no random number, no
-approximation and no floating point in the decision, so the answer is the same on every machine and for every order
-of the files.
+nothing changed. It uses ranks, so an outlier counts as one rank however far out it is. There is no random number and
+no approximation. The decision uses no floating-point arithmetic either: the runs are ordered by their value, and the
+medians and spreads of rules 2 and 3 are worked out as exact whole numbers (every finite `f64` is a whole number of its
+lowest bit, so the sum, difference and halving of medians are exact in 128-bit integers). The answer is the same on every
+machine, for every order of the files and in any unit that scales by a power of two. A number is the `f64` nearest to
+what the file says, so 2% that is exact in decimal but not in binary (0.1 to 0.102) is decided on the binary values.
+The medians printed are rounded to `f64` and take no part in the decision. If the values of one metric span more than
+100 bits, from the top bit of the largest to the lowest bit set in any (a ratio of 1e15 between the largest and the
+smallest is fine, with digits to the end of an `f64`), 128 bits do not hold them: that is exit code 2, not a guess.
 
 A rank test says that the two sides differ, not by how much. So a difference is only named when it is also large:
 
@@ -57,9 +63,23 @@ numbers.
 ## How many runs before it can decide anything
 
 With n runs of main and m of the change there are C(n+m, n) ways to deal them. The smallest p-value there is, when the
-two sides don't overlap at all, is 2 / C(n+m, n). If that is more than 1/20 divided by the number of metrics, no
-data can make the metric real, and the answer is **can't tell**, however large the difference. It is not "no real
-difference": nothing was shown either way, and the report says how many runs would do.
+values are all different and the two sides don't overlap at all, is 2 / C(n+m, n). If that is more than 1/20 divided
+by the number of metrics, no data can make the metric real, and the answer is **can't tell**, however large the
+difference. It is not "no real difference": nothing was shown either way, and the report says how many runs would do.
+
+**With ties** the smallest p-value is larger, and it is worked out from the tied ranks themselves: the best any deal
+of these same values into the same two sizes could do is all the lowest ranks on one side or all the highest, and the
+p-value of that deal is the smallest. If even that is more than 1/20 divided by the number of metrics, no outcome of
+these runs could have been real, and the answer is **can't tell**. For example, 100, 100, 100, 100 against 100, 200,
+200, 200: the best deal puts the three 200s and one 100 on one side, and 10 of the 70 deals are as extreme, so the
+smallest p-value is 1 in 7 and no result of these runs could be real, though the median moved by 100%. It is "no real
+difference" only when the runs could have shown one and didn't. The tests check this against every small case, listing
+every deal: "can't tell" if and only if no deal of the same values has a p-value of 1 in 20 or less.
+
+**All values equal**, in both sides together, is a rule of its own: there is nothing to rank, and the two sides are
+exactly the same. It is "no real difference" when each side has as many runs as would be needed to tell a difference
+between all-different values (the table below), and **can't tell** with fewer: three equal runs say nothing about
+the fourth.
 
 | Metrics compared | Runs of each side that can decide |
 | --- | --- |
@@ -71,8 +91,7 @@ difference": nothing was shown either way, and the report says how many runs wou
 
 At the fewest runs only complete separation counts, so a real but small shift is often missed. The README has how often
 a 10% shift is found at 4 and at 8 runs. "No real difference" at 4 runs means no difference that is large compared
-with the noise; it doesn't rule out a small one. Ties make the true p-value larger than the smallest one counted
-above, so a metric with many equal values can need more runs than the table says.
+with the noise; it doesn't rule out a small one. The table is for values that are all different: a metric with many equal values can need more runs than it says.
 
 A metric in the runs of only one side is not compared and is named in the report as `NOT COMPARED`. It does not count
 in the number of metrics.
@@ -84,5 +103,6 @@ in the number of metrics.
 - It compares medians; a change in only the tail, such as a worse worst case, is not "faster" or "slower" unless
   the median moves.
 - Counts that never vary, such as allocations, are ties. All values equal on both sides is "no real difference" once
-  there are enough runs; a count that differs on every run by the same step is "faster" or "slower" if the median moves
-  by the amounts above.
+  there are enough runs (above); a count that takes few distinct values may be "can't tell" however many runs there are
+  up to 20, if the ties leave the best deal too weak; a count that differs on every run by the same step is "faster"
+  or "slower" if the median moves by the amounts above.

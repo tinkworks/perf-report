@@ -35,9 +35,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let Cli { command: Command::Compare { main, change } } = Cli::parse();
-    let result = compare::read_runs("main", &main)
-        .and_then(|main| compare::read_runs("the change", &change).map(|change| (main, change)))
-        .and_then(|(main, change)| compare::compare(main, change));
+    let result = compare::read_runs(&main, &change).and_then(|(main, change)| compare::compare(main, change));
     match result {
         Ok(report) => {
             print!("{report}");

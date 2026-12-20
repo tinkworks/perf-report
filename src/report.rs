@@ -109,11 +109,11 @@ impl Report {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(format!("larger than {MAX_BYTES} bytes, so not a report"));
         }
-        let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {e}"))?;
+        let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
         if version.as_u64() != Some(VERSION) {
             return Err(format!("version {version} is unknown, only {VERSION} is read"));
         }
-        let mut report: Self = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {e}"))?;
+        let mut report: Self = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
         report.check()?;
         Ok(report)
     }
@@ -152,6 +152,13 @@ impl Report {
         }
         Ok(())
     }
+}
+
+/// `text` with control characters written out, for a message that has a name from the file in it: an
+/// unknown field's name is whatever the file says, and must not move the cursor or recolour the
+/// terminal.
+fn plain(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
 fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
@@ -241,6 +248,15 @@ mod tests {
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4,"#, "")).contains("cpus"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4"#, r#""cpus":4,"gpu":1"#)).contains("gpu"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""better":"lower""#, r#""better":"sideways""#)).contains("sideways"));
+    }
+
+    #[test]
+    fn writes_out_an_unknown_field_before_printing_it() {
+        let text = report(&metric("1", "ms")).replace(r#""cpus":4"#, r#""cpus":4,"a\u001b[31mb\nc":1"#);
+        let message = err(&text);
+        assert!(message.contains("unknown field"), "{message}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("\\u{1b}[31mb\\nc"), "{message}");
     }
 
     #[test]

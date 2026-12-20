@@ -38,10 +38,31 @@ struct Side {
     runs: Vec<Run>,
 }
 
-/// Reads the reports at `paths`, after checking how many there are, so that a long list is not read.
-pub(crate) fn read_runs(name: &str, paths: &[PathBuf]) -> Result<Vec<Run>, Failure> {
-    check_count(name, paths.len())?;
+/// Reads the reports of main and of the change. How many there are, and that no file is named twice,
+/// is checked before any is read, so that a long list is not read.
+pub(crate) fn read_runs(main: &[PathBuf], change: &[PathBuf]) -> Result<(Vec<Run>, Vec<Run>), Failure> {
+    check_count("main", main.len())?;
+    check_count("the change", change.len())?;
+    check_distinct(main, change)?;
+    Ok((read_side(main)?, read_side(change)?))
+}
+
+fn read_side(paths: &[PathBuf]) -> Result<Vec<Run>, Failure> {
     paths.iter().map(|path| Report::read(path).map(|r| (path.clone(), r))).collect::<Result<_, _>>().map_err(Failure::NoAnswer)
+}
+
+/// One file given twice, on either side or both, would count as two runs. The same file by two
+/// names is found when it exists; a file that doesn't is refused when it is read.
+fn check_distinct(main: &[PathBuf], change: &[PathBuf]) -> Result<(), Failure> {
+    let mut seen: BTreeMap<PathBuf, &PathBuf> = BTreeMap::new();
+    for path in main.iter().chain(change) {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if let Some(first) = seen.insert(key, path) {
+            let same = if first == path { String::new() } else { format!(" (as {})", first.display()) };
+            return Err(Failure::NoAnswer(format!("{}{same} is given twice: one run would count as two", path.display())));
+        }
+    }
+    Ok(())
 }
 
 fn check_count(name: &str, count: usize) -> Result<(), Failure> {
@@ -128,7 +149,9 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
         return Err(Failure::NoAnswer("no metric is in the reports of both main and the change: nothing to compare".into()));
     }
     let samples: Vec<Samples> = both.iter().map(|(_, s)| Samples { main: &s.main, change: &s.change, better: s.better }).collect();
-    let decisions = stats::decide(&samples);
+    let decisions = stats::decide(&samples).map_err(|i| {
+        Failure::NoAnswer(format!("metric {:?}: the values span more orders of magnitude than can be compared exactly", both[i].0))
+    })?;
 
     let mut out = String::new();
     let _ = writeln!(out, "{} runs of main, {} of the change, on {}", main.runs.len(), change.runs.len(), machine.describe());
@@ -144,7 +167,11 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
         let Decision { verdict, main: m, change: c } = decisions[i];
         counts[verdict as usize] += 1;
         let unit = &s.unit;
-        let percent = if m.median == 0.0 { String::new() } else { format!(", {:+.1}%", (c.median - m.median) / m.median.abs() * 100.0) };
+        let percent = if m.median == 0.0 {
+            String::new()
+        } else {
+            format!(", {}%", significant((c.median - m.median) / m.median.abs() * 100.0, true))
+        };
         let _ = writeln!(
             out,
             "{name}: {} ({unit}, {} is better): main {} ±{} (n={n_main}), change {} ±{} (n={n_change}){percent}",
@@ -175,9 +202,17 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
     Ok(out)
 }
 
+/// Every significant digit there is: the shortest text that reads back as the same number.
 fn number(value: f64) -> String {
-    let text = format!("{value:.4}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    let text = format!("{value:?}");
+    text.strip_suffix(".0").map_or(text.clone(), str::to_string)
+}
+
+/// Three significant digits, with a sign if `signed`, for a percentage.
+fn significant(value: f64, signed: bool) -> String {
+    let exponent: i32 = format!("{value:.2e}").rsplit('e').next().and_then(|e| e.parse().ok()).unwrap_or(0);
+    let decimals = usize::try_from(2 - exponent).unwrap_or(0);
+    if signed { format!("{value:+.decimals$}") } else { format!("{value:.decimals$}") }
 }
 
 #[cfg(test)]
@@ -228,6 +263,26 @@ mod tests {
         assert!(out.contains("only_main: NOT COMPARED, only in the reports of main (5 runs)"), "{out}");
         assert!(out.contains("only_change: NOT COMPARED, only in the reports of the change (5 runs)"), "{out}");
         assert!(out.contains("2 not compared"));
+    }
+
+    #[test]
+    fn prints_significant_digits_not_four_decimals() {
+        assert_eq!(number(0.000_012_34), "1.234e-5");
+        assert_eq!(number(100.0), "100");
+        assert_eq!(number(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(significant(10.0, true), "+10.0");
+        assert_eq!(significant(0.012_34, true), "+0.0123");
+        assert_eq!(significant(-123.4, true), "-123");
+        let out = compare(runs("main", &[1e-6, 1.1e-6, 0.9e-6, 1e-6, 1e-6]), runs("change", &[2e-6; 5])).expect("compare");
+        assert!(out.contains("main 1e-6 ±0"), "{out}");
+    }
+
+    #[test]
+    fn values_too_far_apart_are_no_answer() {
+        let wide = |p: &str| vec![run(p, 4, &timing("parse", 1e-300)), run(p, 4, &timing("parse", 1e300))];
+        let failure = compare(wide("a"), wide("b")).expect_err("too wide");
+        assert_eq!(failure.code(), 2);
+        assert!(failure.message().contains("\"parse\""));
     }
 
     #[test]

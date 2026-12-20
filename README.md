@@ -31,9 +31,13 @@ side, and a verdict:
 - **FASTER** or **SLOWER**: moved in the better or the worse direction (the report says which is better), by a real
   amount that is also larger than main's own noise.
 - **NO REAL DIFFERENCE**: enough runs to have found a difference, and none was.
-- **CAN'T TELL**: too few runs to decide, however large the difference. It is not "no change", and the line says how
-  many runs it takes. This depends on how many metrics are compared.
+- **CAN'T TELL**: too few runs to decide, however large the difference: no way of dealing these same values between
+  the two sides could have been real. It is not "no change", and the line says how many runs it takes at least. This
+  depends on how many metrics are compared, and on ties: runs with many equal values can need more.
 - **NOT COMPARED**: the metric is in the reports of one side only.
+
+The medians and spreads are printed with all their significant digits. A file named twice is refused, as one run would
+count as two.
 
 The rule, the options it was chosen from, and how many runs each needs are in [docs/statistics.md](docs/statistics.md).
 The answer doesn't depend on the order of the files, the machine or a random seed.
@@ -66,7 +70,7 @@ cargo test --release rates -- --nocapture 2>&1 | grep '^rates'
 The numbers come from a fixed seed and whole-number counting, so they are the same on any machine. The tests assert at
 least 80% found and at most 1 in 20 wrong.
 
-Checking 256 metrics of 20 runs each takes 0.25 s (release build, same machine).
+Checking 256 metrics of 20 runs each takes 0.22 s (release build, same machine).
 
 ## Build
 
@@ -79,7 +83,7 @@ cargo build --release
 | Code | Means |
 | --- | --- |
 | 0 | `compare` compared. Read the verdicts: "can't tell" and "not compared" are still 0 |
-| 2 | No answer: a report is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), too large, or there are too many or none of them; no metric is in both sides; or the command line is wrong |
+| 2 | No answer: a report is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), too large, or there are too many or none of them; one file is named twice; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; or the command line is wrong |
 | 3 | The runs are from different kinds of machine (`os`, `arch`, `cpu`, `cpus`, `memory_gib` make a kind) |
 
 ## License
