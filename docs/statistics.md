@@ -119,6 +119,13 @@ At the fewest runs only complete separation counts, so a real but small shift is
 a 10% shift is found at 4 and at 8 runs. "No real difference" at 4 runs means no difference that is large compared
 with the noise; it doesn't rule out a small one. The table is for values that are all different: a metric with many equal values can need more runs than it says.
 
+**Heavy tails.** With 8 runs a 10% shift on 3% noise is found at least 80 times in 100 in every kind of noise the
+README lists but Cauchy, whose tail is so long it has no mean: there it takes 12 runs. A rank test whose scores give
+the most extreme ranks less weight finds more in such noise, and less in noise without long tails. It isn't used: the
+shift printed is what the rank-sum test tests, the counts of the best deal and of the runs that ties need are for rank
+sums, and the scores would be chosen for a tail the runs may not have. Neither choice changes how often noise is
+called a change: any exact permutation test keeps it at 1 in 20.
+
 A metric in the runs of only one side is not compared and is named in the report as `NOT COMPARED`. It does not count
 in the number of metrics.
 
