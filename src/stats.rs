@@ -53,11 +53,33 @@ pub(crate) struct Samples<'a> {
     pub(crate) better: Better,
 }
 
+/// What it would take to tell, when the answer is "can't tell".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum More {
+    /// At least this many runs of each side. `tied` if the count allows for the ties of these values,
+    /// which can need more than values that are all different.
+    Runs { each: usize, tied: bool },
+    /// More than [`MAX_RUNS`] of each, for values that are all different.
+    BeyondMax,
+    /// Values this tied can't decide at any number of runs up to [`MAX_RUNS`] of each: `same` of the
+    /// `of` runs have one value.
+    TooTied { same: usize, of: usize },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Decision {
     pub(crate) verdict: Verdict,
     pub(crate) main: Summary,
     pub(crate) change: Summary,
+    /// The typical difference of a run of the change from a run of main: the median of the
+    /// differences of every pair (the Hodges-Lehmann shift). Positive is up. For printing: the
+    /// decision uses the same shift worked out exactly.
+    pub(crate) shift: f64,
+    /// The medians moved the other way from the verdict: the runs fall in groups that moved
+    /// differently, such as a cache hit that got slower and a miss that got faster.
+    pub(crate) other_way: bool,
+    /// For "can't tell", what it would take to tell.
+    pub(crate) more: Option<More>,
 }
 
 /// A p-value as a fraction: `extreme` of `total` equally likely assignments are at least as extreme.
@@ -87,6 +109,9 @@ struct Test {
     /// on each side: the values dealt as far apart as the ties allow. If even that is too large, no
     /// outcome of the runs could have been real.
     best: PValue,
+    /// The side the change leans to: `Some(true)` if its rank sum is above the middle, `Some(false)`
+    /// if below, `None` if at it.
+    up: Option<bool>,
 }
 
 /// The exact two-sided permutation test on the sum of the ranks of the change's values.
@@ -139,7 +164,12 @@ fn rank_test(main: &[f64], change: &[f64]) -> Test {
             best += u128::from(count);
         }
     }
-    Test { p: PValue { extreme, total }, best: PValue { extreme: best, total } }
+    let up = match (observed * all).cmp(&(n * sum_all)) {
+        Ordering::Greater => Some(true),
+        Ordering::Less => Some(false),
+        Ordering::Equal => None,
+    };
+    Test { p: PValue { extreme, total }, best: PValue { extreme: best, total }, up }
 }
 
 /// The number of ways to choose `n` of `n + m` runs.
@@ -157,8 +187,86 @@ fn can_decide(n: usize, m: usize, metrics: usize) -> bool {
 
 /// The fewest runs of each side that can decide when `metrics` are compared at once, or `None` if
 /// that is more than [`MAX_RUNS`]. It is for values that are all different: ties can need more.
-pub(crate) fn runs_needed(metrics: usize) -> Option<usize> {
+fn runs_needed(metrics: usize) -> Option<usize> {
     (1..=MAX_RUNS).find(|&runs| can_decide(runs, runs, metrics))
+}
+
+/// The smallest p-value any deal of values with these ties into `n` and the rest could have, as
+/// [`Test::best`], counted without listing the deals. `groups` are the sizes of the groups of equal
+/// values, in the order of the values. The most extreme deals put the `n` lowest values on one side,
+/// or the `n` highest: within the group the line between them falls in, any of its members will do,
+/// and every other deal is nearer the middle.
+fn best_of_ties(groups: &[usize], n: usize) -> PValue {
+    let all: usize = groups.iter().sum();
+    // Each group's doubled mean rank, as in `rank_test`.
+    let mut scores = Vec::with_capacity(groups.len());
+    let mut start = 0;
+    for &size in groups {
+        scores.push(2 * start + 1 + size);
+        start += size;
+    }
+    // From the lowest end: the sum of the `n` lowest scores, and the ways to choose them.
+    let end = |order: &mut dyn Iterator<Item = (usize, usize)>| {
+        let (mut left, mut sum, mut ways) = (n, 0, 1_u128);
+        for (size, score) in order {
+            let take = left.min(size);
+            sum += take * score;
+            ways *= choices(take, size - take);
+            left -= take;
+            if left == 0 {
+                break;
+            }
+        }
+        (sum, ways)
+    };
+    let pairs = || groups.iter().copied().zip(scores.iter().copied());
+    let (low, low_ways) = end(&mut pairs());
+    let (high, high_ways) = end(&mut pairs().rev());
+    let sum_all = all * (all + 1);
+    let distance = |s: usize| (s * all).abs_diff(n * sum_all);
+    let total = choices(n, all - n);
+    let extreme = match distance(low).cmp(&distance(high)) {
+        Ordering::Greater => low_ways,
+        Ordering::Less => high_ways,
+        // Both ends as far out, or all the values equal and every deal the same.
+        Ordering::Equal if low == high => total,
+        Ordering::Equal => low_ways + high_ways,
+    };
+    PValue { extreme, total }
+}
+
+/// For "can't tell" on values that are not all equal: how many runs of each side it would take.
+/// The ties of the runs are carried over to more runs in proportion: a group of equal values keeps
+/// its share of the runs, and values seen once stay all different. If no number of runs up to
+/// [`MAX_RUNS`] of each could decide with such ties, more runs won't help.
+fn more_for_ties(main: &[f64], change: &[f64], metrics: usize) -> More {
+    let mut pooled: Vec<f64> = main.iter().chain(change).copied().collect();
+    pooled.sort_by(f64::total_cmp);
+    let groups: Vec<usize> = pooled.chunk_by(|a, b| a.total_cmp(b).is_eq()).map(<[f64]>::len).collect();
+    let Some(untied) = runs_needed(metrics) else { return More::BeyondMax };
+    if groups.iter().all(|&g| g == 1) {
+        return More::Runs { each: untied, tied: false };
+    }
+    let total = pooled.len();
+    let decides = |each: usize| {
+        // Largest remainder: the groups' shares of 2 * each runs, rounded to add up.
+        let quotas: Vec<usize> = groups.iter().map(|&g| g * 2 * each).collect();
+        let mut sizes: Vec<usize> = quotas.iter().map(|q| q / total).collect();
+        let mut by_remainder: Vec<usize> = (0..groups.len()).collect();
+        by_remainder.sort_by_key(|&i| (std::cmp::Reverse(quotas[i] % total), i));
+        let short = 2 * each - sizes.iter().sum::<usize>();
+        for &i in &by_remainder[..short] {
+            sizes[i] += 1;
+        }
+        let scaled: Vec<usize> =
+            groups.iter().zip(&sizes).flat_map(|(&g, &s)| if g == 1 { vec![1; s] } else { vec![s] }).filter(|&s| s > 0).collect();
+        best_of_ties(&scaled, each).within_alpha_over(metrics)
+    };
+    let fewest = main.len().min(change.len()) + 1;
+    match (fewest..=MAX_RUNS).find(|&each| decides(each)) {
+        Some(each) => More::Runs { each, tied: true },
+        None => More::TooTied { same: groups.iter().copied().max().unwrap_or(0), of: total },
+    }
 }
 
 /// Holm's step-down: which p-values are real, with all of them tested together at alpha.
@@ -231,12 +339,28 @@ fn exact_median(values: &[i128]) -> i128 {
     if sorted.len() % 2 == 1 { sorted[mid] } else { i128::midpoint(sorted[mid - 1], sorted[mid]) }
 }
 
-/// Whether the median moved by a difference worth naming and larger than main's own noise: at
-/// least [`MIN_EFFECT_PERCENT`] of main's median, and more than main's median absolute deviation.
-/// All in the exact whole numbers of [`exact`]. Returns the direction too: positive is up.
+/// The median of the differences of every run of the change from every run of main: the
+/// Hodges-Lehmann shift, the estimate that goes with the rank test. Exact: the values are multiples
+/// of 4, so the midpoint of two differences is whole.
+fn exact_shift(main: &[i128], change: &[i128]) -> i128 {
+    let differences: Vec<i128> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
+    exact_median(&differences)
+}
+
+/// The same shift in `f64`, for printing only.
+fn shift_for_printing(main: &[f64], change: &[f64]) -> f64 {
+    let mut differences: Vec<f64> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
+    differences.sort_by(f64::total_cmp);
+    median_of_sorted(&differences)
+}
+
+/// Whether the shift of [`exact_shift`] is a difference worth naming and larger than main's own
+/// noise: at least [`MIN_EFFECT_PERCENT`] of main's median, and more than main's median absolute
+/// deviation. All in the exact whole numbers of [`exact`]. Returns the direction too: positive is
+/// up.
 fn moved(main: &[i128], change: &[i128]) -> Option<bool> {
     let main_median = exact_median(main);
-    let shift = exact_median(change) - main_median;
+    let shift = exact_shift(main, change);
     let deviations: Vec<i128> = main.iter().map(|v| (v - main_median).abs()).collect();
     let spread = exact_median(&deviations);
     let worth_naming = shift.abs() * 100 >= MIN_EFFECT_PERCENT * main_median.abs();
@@ -253,7 +377,9 @@ pub(crate) fn decide(samples: &[Samples]) -> Result<Vec<Decision>, usize> {
     let mut decisions = Vec::new();
     for (i, ((s, test), real)) in samples.iter().zip(&tests).zip(real).enumerate() {
         let (main, change) = exact(s.main, s.change).ok_or(i)?;
-        let up = if real { moved(&main, &change) } else { None };
+        // The direction is the rank test's. The shift can't lean the other way from the rank sum (more
+        // than half the pairs lean the way the shift does), and if it ever did, nothing is named.
+        let up = if real { moved(&main, &change).filter(|&up| Some(up) == test.up) } else { None };
         let all_equal = s.main.iter().chain(s.change).all(|v| v.total_cmp(&s.main[0]).is_eq());
         let could_decide = if all_equal {
             // Nothing to rank: every run is the same number. That is no difference, once there are
@@ -268,7 +394,23 @@ pub(crate) fn decide(samples: &[Samples]) -> Result<Vec<Decision>, usize> {
             None if real || could_decide => Verdict::NoRealDifference,
             None => Verdict::CantTell,
         };
-        decisions.push(Decision { verdict, main: summarize(s.main), change: summarize(s.change) });
+        let median_shift = exact_median(&change) - exact_median(&main);
+        let other_way = up.is_some_and(|up| median_shift != 0 && (median_shift > 0) != up);
+        let more = (verdict == Verdict::CantTell).then(|| {
+            if all_equal {
+                runs_needed(samples.len()).map_or(More::BeyondMax, |each| More::Runs { each, tied: false })
+            } else {
+                more_for_ties(s.main, s.change, samples.len())
+            }
+        });
+        decisions.push(Decision {
+            verdict,
+            main: summarize(s.main),
+            change: summarize(s.change),
+            shift: shift_for_printing(s.main, s.change),
+            other_way,
+            more,
+        });
     }
     Ok(decisions)
 }
@@ -383,6 +525,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The direction named and the shift both agree with the side the rank sum leans to, and the
+    /// best p-value counted without listing the deals is the one listed. Every small case.
+    fn check_direction_and_best(alphabet: &[f64], largest: usize) {
+        for n in 1..=largest {
+            for m in 1..=largest {
+                for main in multisets(alphabet, n) {
+                    for change in multisets(alphabet, m) {
+                        let test = rank_test(&main, &change);
+                        let (a, b) = exact(&main, &change).expect("fits");
+                        let shift = exact_shift(&a, &b);
+                        let leans = (shift != 0).then_some(shift > 0);
+                        assert!(leans.is_none() || test.up.is_none() || leans == test.up, "{main:?} {change:?}");
+                        match one(&main, &change) {
+                            Verdict::Slower => assert_eq!(test.up, Some(true), "{main:?} {change:?}"),
+                            Verdict::Faster => assert_eq!(test.up, Some(false), "{main:?} {change:?}"),
+                            _ => {}
+                        }
+                        let mut pooled: Vec<f64> = main.iter().chain(&change).copied().collect();
+                        pooled.sort_by(f64::total_cmp);
+                        let groups: Vec<usize> = pooled.chunk_by(|x, y| x.total_cmp(y).is_eq()).map(<[f64]>::len).collect();
+                        assert_eq!(best_of_ties(&groups, m), test.best, "{main:?} {change:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_direction_is_the_rank_tests_and_the_best_deal_is_counted_exactly() {
+        check_direction_and_best(&[100.0, 150.0, 200.0], 4);
+        check_direction_and_best(&[90.0, 100.0, 103.0, 200.0], 3);
+        check_direction_and_best(&[100.0, 200.0], 6);
+    }
+
+    /// Issue #12: the hit got 3% slower and the miss much faster. The rank test says lower; it was
+    /// called slower, by the medians.
+    #[test]
+    fn issue_12_two_modes_that_move_apart_are_named_the_way_the_rank_test_leans() {
+        let main: Vec<f64> = [100.0; 11].into_iter().chain([200.0; 9]).collect();
+        let change: Vec<f64> = [103.0; 11].into_iter().chain([90.0; 9]).collect();
+        let test = rank_test(&main, &change);
+        assert!(test.p.within_alpha_over(1), "{:?}", test.p);
+        assert_eq!(test.up, Some(false));
+        let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
+        assert_eq!(d.verdict, Verdict::Faster);
+        // The median of the 400 differences is 90 - 100: the change is 10 lower than main's median of 100.
+        assert_eq!(d.shift.to_bits(), (-10.0_f64).to_bits());
+        assert!(d.other_way, "the medians went up by 3");
+        // Higher is better: the same runs are slower, never faster.
+        let higher = decide(&[Samples { main: &main, change: &change, better: Better::Higher }]).expect("exact")[0];
+        assert_eq!(higher.verdict, Verdict::Slower);
+    }
+
+    /// Issue #13: 20 runs against 20 with one run different can never decide. It asked for 4 runs.
+    #[test]
+    fn issue_13_values_too_tied_to_decide_at_any_number_of_runs_say_so() {
+        let main: Vec<f64> = [100.0; 19].into_iter().chain([1000.0]).collect();
+        let change = [100.0; 20];
+        let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
+        assert_eq!(d.verdict, Verdict::CantTell);
+        assert_eq!(d.more, Some(More::TooTied { same: 39, of: 40 }));
+        // The same share at 5 runs is no better at 20.
+        let few: Vec<f64> = [100.0; 4].into_iter().chain([1000.0]).collect();
+        assert_eq!(more_for_ties(&few, &[100.0; 5], 1), More::TooTied { same: 9, of: 10 });
+    }
+
+    #[test]
+    fn ties_that_more_runs_can_break_name_a_count_not_yet_reached() {
+        // Three of eight runs at 200: at 5 of each, four of the ten are 200 and the change can hold
+        // them all with one 100, as docs/statistics.md says.
+        assert_eq!(more_for_ties(&[100.0; 4], &[100.0, 200.0, 200.0, 200.0], 1), More::Runs { each: 5, tied: true });
+        // Without ties it is the count for values that are all different.
+        assert_eq!(more_for_ties(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], 1), More::Runs { each: 4, tied: false });
+        assert_eq!(more_for_ties(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], usize::MAX / 1_000), More::BeyondMax);
+        // Every value equal is a rule of its own: enough runs of each, not "too tied".
+        let d = decide(&[Samples { main: &[7.0; 3], change: &[7.0; 3], better: Better::Lower }]).expect("exact")[0];
+        assert_eq!(d.more, Some(More::Runs { each: 4, tied: false }));
     }
 
     #[test]
@@ -531,6 +752,37 @@ mod tests {
         fn normal(&mut self) -> f64 {
             (0..12).map(|_| self.uniform()).sum::<f64>() - 6.0
         }
+    }
+
+    /// Issue #12 drawn at random: main is a cache hit at 100 or a miss at 200, the change hits at 103
+    /// and misses at 90. The change is lower in 70% of pairs and its mean falls; its median rises.
+    /// It is called slower no more often than the rank test errs that way, and with no change the
+    /// two modes are not called real more than 1 in 20.
+    #[test]
+    fn rates_when_two_modes_move_apart() {
+        let mut rng = Rng(5);
+        let mut mode = |hit: f64, miss: f64| if rng.uniform() < 0.55 { hit } else { miss } * (1.0 + 0.005 * rng.normal());
+        let (trials, runs) = (1000, 12);
+        let (mut slower, mut faster, mut false_calls) = (0, 0, 0);
+        for _ in 0..trials {
+            let main: Vec<f64> = (0..runs).map(|_| mode(100.0, 200.0)).collect();
+            let change: Vec<f64> = (0..runs).map(|_| mode(103.0, 90.0)).collect();
+            let same: Vec<f64> = (0..runs).map(|_| mode(100.0, 200.0)).collect();
+            match one(&main, &change) {
+                Verdict::Slower => slower += 1,
+                Verdict::Faster => faster += 1,
+                _ => {}
+            }
+            false_calls += usize::from(matches!(one(&main, &same), Verdict::Faster | Verdict::Slower));
+        }
+        eprintln!(
+            "rates two modes apart, {runs} runs: called slower {slower}/{trials}, faster {faster}/{trials}; no change called real {false_calls}/{trials}"
+        );
+        // Slower only when the runs drawn really do rank higher, which a test at 1 in 20 allows 1 in 40
+        // times each way.
+        assert!(at_most_one_in(slower, trials, 40), "{slower}");
+        assert!(at_least_percent(faster, trials, 30), "{faster}");
+        assert!(at_most_one_in(false_calls, trials, 20), "{false_calls}");
     }
 
     #[derive(Clone, Copy, Debug)]

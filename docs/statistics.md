@@ -34,7 +34,11 @@ The medians printed are rounded to `f64` and take no part in the decision. If th
 100 bits, from the top bit of the largest to the lowest bit set in any (a ratio of 1e15 between the largest and the
 smallest is fine, with digits to the end of an `f64`), 128 bits do not hold them: that is exit code 2, not a guess.
 
-A rank test says that the two sides differ, not by how much. So a difference is only named when it is also large:
+A rank test says that the two sides differ, not by how much. The estimate that goes with it is the **shift**: the
+median of the differences of every run of the change from every run of main (the Hodges-Lehmann estimate; 20 runs
+against 20 are 400 differences). It is what the rank test tests: at least half the pairs differ the way the shift
+does, so the shift never leans against the side the rank sum leans to. A difference is only named when the shift is
+also large:
 
 ## The rule
 
@@ -42,12 +46,23 @@ A metric is **faster** or **slower** when all three hold:
 
 1. The exact rank test is real after the correction for the number of metrics (below), at 1 chance in 20 that any
    metric of the comparison is called real when none changed.
-2. The median moved by at least **2%** of main's median (the smallest difference worth naming; if main's median is 0,
-   any difference is). A change that is certain but smaller is "no real difference".
-3. The median moved by more than main's own spread, the median absolute deviation of main's runs: the difference is
-   larger than the noise main shows by itself.
+2. The shift is at least **2%** of main's median (the smallest difference worth naming; if main's median is 0, any
+   difference is). A change that is certain but smaller is "no real difference".
+3. The shift is more than main's own spread, the median absolute deviation of main's runs: the difference is larger
+   than the noise main shows by itself.
 
-Faster and slower mean better and worse for the direction the report gives (`better`: `lower` or `higher`).
+Faster and slower mean better and worse for the direction the report gives (`better`: `lower` or `higher`). The
+direction is the rank test's, and the percentage printed is the shift as a share of main's median: the verdict, the
+test that decided it and the number beside it are about one effect.
+
+**When the medians move the other way.** A metric with two modes, such as a cache hit or miss, can move them apart:
+main hits at 100 and misses at 200 (11 and 9 of 20 runs), the change hits at 103 and misses at 90. The median rose 3%,
+the mean fell 33%, and the change is lower in 70% of the pairs; the rank test says lower (two-sided p = 0.027, counted exactly with the ties). The
+verdict is **faster**, by the shift of -10%, and a line under it says the medians moved the other way, by +3%.
+Naming the direction from the medians, as an earlier version did, called this slower. Answering "no real difference"
+would hide a difference the test showed, and "can't tell" means that no deal of the runs could have been real, which
+isn't so here. Neither choice changes how often noise is called a change: that rate is the rank test's, at most 1 in
+20 for all metrics together, and a rule that names fewer can only lower it.
 
 Otherwise the metric is **no real difference**, unless the runs could not have decided, when it is **can't tell**.
 
@@ -76,6 +91,17 @@ smallest p-value is 1 in 7 and no result of these runs could be real, though the
 difference" only when the runs could have shown one and didn't. The tests check this against every small case, listing
 every deal: "can't tell" if and only if no deal of the same values has a p-value of 1 in 20 or less.
 
+**How many runs ties need.** The count in the table below is for values that are all different. For runs with ties,
+the report carries the ties over to more runs in proportion: each group of equal values keeps its share of the runs,
+and values seen once stay all different. It names the fewest runs of each side, more than it has, at which such runs
+could decide: for 100, 100, 100, 100 against 100, 200, 200, 200, "with ties like these it takes about 5 runs of
+each". If none up to 20 can, it says that more runs
+won't help, and how many of the runs have one value: 19 runs of 100 and one of 1000 against 20 of 100 is 39 of 40 runs
+at one value, and no deal of such runs, at any number up to 20 of each, has a p-value under 1 in 20. The smallest
+p-value of a tie pattern is counted without listing the deals: the most extreme deals take all the lowest values to
+one side (or all the highest), any members of the group the line falls in will do, and every other deal is nearer the
+middle. The tests check this count against listing every deal.
+
 **All values equal**, in both sides together, is a rule of its own: there is nothing to rank, and the two sides are
 exactly the same. It is "no real difference" when each side has as many runs as would be needed to tell a difference
 between all-different values (the table below), and **can't tell** with fewer: three equal runs say nothing about
@@ -100,9 +126,9 @@ in the number of metrics.
 
 - It doesn't use the order of the runs, so it can't see a drift that is the same in both sides' runs, or tell a drift
   from a change when the runs were not alternated.
-- It compares medians; a change in only the tail, such as a worse worst case, is not "faster" or "slower" unless
-  the median moves.
+- It compares typical runs; a change in only the tail, such as a worse worst case, is not "faster" or "slower" unless
+  the shift moves.
 - Counts that never vary, such as allocations, are ties. All values equal on both sides is "no real difference" once
   there are enough runs (above); a count that takes few distinct values may be "can't tell" however many runs there are
-  up to 20, if the ties leave the best deal too weak; a count that differs on every run by the same step is "faster"
-  or "slower" if the median moves by the amounts above.
+  up to 20, if the ties leave the best deal too weak, and the report then says more runs won't help; a count that
+  differs on every run by the same step is "faster" or "slower" if the shift is as large as above.

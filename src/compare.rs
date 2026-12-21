@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::report::{Better, Machine, Report};
-use crate::stats::{self, Decision, MAX_RUNS, Samples, Verdict};
+use crate::stats::{self, Decision, MAX_RUNS, More, Samples, Verdict};
 
 /// Why there is no comparison, and the exit code that says so.
 #[derive(Debug, PartialEq, Eq)]
@@ -117,13 +117,11 @@ fn collect(main: &Side, change: &Side) -> Result<BTreeMap<String, Series>, Failu
                 });
                 if entry.unit != metric.unit || entry.better != metric.better {
                     return Err(Failure::NoAnswer(format!(
-                        "{}: metric {:?} is in {} ({}, {} is better) elsewhere and in {} ({}, {} is better) here",
+                        "{}: metric {:?} is in {} ({} is better) elsewhere and in {} ({} is better) here",
                         path.display(),
                         metric.name,
                         entry.unit,
-                        entry.unit,
                         entry.better.as_str(),
-                        metric.unit,
                         metric.unit,
                         metric.better.as_str(),
                     )));
@@ -156,6 +154,10 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
     let mut out = String::new();
     let _ = writeln!(out, "{} runs of main, {} of the change, on {}", main.runs.len(), change.runs.len(), machine.describe());
     let _ = writeln!(out, "median ±spread (median absolute deviation) of the runs; faster and slower mean better and worse");
+    let _ = writeln!(
+        out,
+        "the percentage is the typical difference of a run of the change from a run of main (the median of every pair), as a share of main's median"
+    );
     let mut counts = [0_usize; 5];
     for (name, s) in &series {
         let (Some(i), n_main, n_change) = (both.iter().position(|(n, _)| n == &name), s.main.len(), s.change.len()) else {
@@ -164,14 +166,11 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
             let _ = writeln!(out, "{name}: NOT COMPARED, only in the reports of {only} ({n} runs)");
             continue;
         };
-        let Decision { verdict, main: m, change: c } = decisions[i];
+        let Decision { verdict, main: m, change: c, shift, other_way, more } = decisions[i];
         counts[verdict as usize] += 1;
         let unit = &s.unit;
-        let percent = if m.median == 0.0 {
-            String::new()
-        } else {
-            format!(", {}%", significant((c.median - m.median) / m.median.abs() * 100.0, true))
-        };
+        let percent_of_main = |by: f64| significant(by / m.median.abs() * 100.0, true);
+        let percent = if m.median == 0.0 { String::new() } else { format!(", {}%", percent_of_main(shift)) };
         let _ = writeln!(
             out,
             "{name}: {} ({unit}, {} is better): main {} ±{} (n={n_main}), change {} ±{} (n={n_change}){percent}",
@@ -182,12 +181,42 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
             number(c.median),
             number(c.spread),
         );
-        if verdict == Verdict::CantTell {
-            let need = match stats::runs_needed(both.len()) {
-                Some(runs) => format!("at least {runs} runs of each"),
-                None => format!("more than {MAX_RUNS} runs of each"),
-            };
-            let _ = writeln!(out, "    too few runs to tell whether it changed: comparing {} metrics, it takes {need}", both.len());
+        if other_way {
+            let by = if m.median == 0.0 { number(c.median - m.median) } else { format!("{}%", percent_of_main(c.median - m.median)) };
+            let _ = writeln!(
+                out,
+                "    the medians moved the other way ({by}): the runs fall in groups that moved differently, and most \
+                 pairs of a run of the change and a run of main differ the way the verdict says"
+            );
+        }
+        let metrics = both.len();
+        match more {
+            None => {}
+            Some(More::Runs { each, tied: false }) => {
+                let _ = writeln!(
+                    out,
+                    "    too few runs to tell whether it changed: comparing {metrics} metrics, it takes at least {each} runs of each"
+                );
+            }
+            Some(More::Runs { each, tied: true }) => {
+                let _ = writeln!(
+                    out,
+                    "    too few runs to tell whether it changed: comparing {metrics} metrics, with ties like these it takes about {each} runs of each"
+                );
+            }
+            Some(More::BeyondMax) => {
+                let _ = writeln!(
+                    out,
+                    "    too few runs to tell whether it changed: comparing {metrics} metrics, it takes more than {MAX_RUNS} runs of each"
+                );
+            }
+            Some(More::TooTied { same, of }) => {
+                let _ = writeln!(
+                    out,
+                    "    more runs won't help: {same} of the {of} runs have the same value, and values this tied can't show a difference \
+                     at any number of runs up to {MAX_RUNS} of each (comparing {metrics} metrics)"
+                );
+            }
         }
     }
     let _ = writeln!(
@@ -252,6 +281,28 @@ mod tests {
         assert!(!out.contains("NO REAL DIFFERENCE"));
     }
 
+    /// Issue #12: the medians went up 3%, the rank test and the typical difference say lower.
+    #[test]
+    fn issue_12_a_bimodal_change_is_faster_and_says_the_medians_moved_the_other_way() {
+        let main: Vec<f64> = [100.0; 11].into_iter().chain([200.0; 9]).collect();
+        let change: Vec<f64> = [103.0; 11].into_iter().chain([90.0; 9]).collect();
+        let out = compare(runs("main", &main), runs("change", &change)).expect("compare");
+        assert!(out.contains("parse: FASTER (ms, lower is better): main 100 ±0 (n=20), change 103 ±0 (n=20), -10.0%"), "{out}");
+        assert!(out.contains("the medians moved the other way (+3.00%)"), "{out}");
+        assert!(!out.contains("SLOWER"), "{out}");
+    }
+
+    /// Issue #13: twenty runs each, one of them different, can never decide: it asked for 4 runs.
+    #[test]
+    fn issue_13_too_tied_says_more_runs_wont_help() {
+        let main: Vec<f64> = [100.0; 19].into_iter().chain([1000.0]).collect();
+        let out = compare(runs("main", &main), runs("change", &[100.0; 20])).expect("compare");
+        assert!(out.contains("parse: CAN'T TELL"), "{out}");
+        assert!(out.contains("more runs won't help: 39 of the 40 runs have the same value"), "{out}");
+        assert!(out.contains("up to 20 of each"), "{out}");
+        assert!(!out.contains("at least 4 runs"), "{out}");
+    }
+
     #[test]
     fn names_a_metric_that_is_on_one_side_only() {
         let with = |only: &'static str| -> Vec<Run> {
@@ -312,7 +363,11 @@ mod tests {
         let change = vec![run("change.json", 4, r#"{"name":"parse","value":1,"unit":"s","better":"lower"}"#)];
         let failure = compare(main, change).expect_err("two units");
         assert_eq!(failure.code(), 2);
-        assert!(failure.message().contains("\"parse\""));
+        assert!(
+            failure.message().ends_with(r#"metric "parse" is in ms (lower is better) elsewhere and in s (lower is better) here"#),
+            "{}",
+            failure.message()
+        );
     }
 
     #[test]

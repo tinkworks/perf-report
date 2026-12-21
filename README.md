@@ -26,14 +26,17 @@ perf-report compare --main main-1.json main-2.json ... --change change-1.json ch
 
 Each file is one run's [report](docs/report.md) ([schema](docs/report.schema.json)); give the runs of main and of the
 change, 20 of each at most. For each metric it prints the median and the spread (median absolute deviation) of each
-side, and a verdict:
+side, the typical difference of a run of the change from a run of main as a percentage of main's median (the median
+of every pair's difference), and a verdict:
 
 - **FASTER** or **SLOWER**: moved in the better or the worse direction (the report says which is better), by a real
-  amount that is also larger than main's own noise.
+  amount that is also larger than main's own noise. The direction is the rank test's; if the medians moved the other
+  way, as when two modes move apart, a line under it says so.
 - **NO REAL DIFFERENCE**: enough runs to have found a difference, and none was.
 - **CAN'T TELL**: too few runs to decide, however large the difference: no way of dealing these same values between
   the two sides could have been real. It is not "no change", and the line says how many runs it takes at least. This
-  depends on how many metrics are compared, and on ties: runs with many equal values can need more.
+  depends on how many metrics are compared, and on ties: runs with many equal values can need more, and when no
+  number up to 20 of each could decide, the line says more runs won't help.
 - **NOT COMPARED**: the metric is in the reports of one side only.
 
 The medians and spreads are printed with all their significant digits. A file named twice is refused, as one run would
@@ -52,16 +55,18 @@ how often a real 10% slowdown is called slower.
 
 | Noise | No change called real, 8 runs each | A 10% shift found, 8 runs each |
 | --- | --- | --- |
-| Normal | 173 of 4000 (4.3%) | 4000 of 4000 (100%) |
-| Skewed | 99 of 4000 (2.5%) | 3971 of 4000 (99.3%) |
-| Two-peaked | 214 of 4000 (5.4%) | 3572 of 4000 (89.3%) |
-| With outliers | 184 of 4000 (4.6%) | 3356 of 4000 (83.9%) |
+| Normal | 183 of 4000 (4.6%) | 4000 of 4000 (100%) |
+| Skewed | 74 of 4000 (1.9%) | 3972 of 4000 (99.3%) |
+| Two-peaked | 201 of 4000 (5.0%) | 3641 of 4000 (91.0%) |
+| With outliers | 201 of 4000 (5.0%) | 3356 of 4000 (83.9%) |
 
 At 4 runs each, the fewest that can decide one metric, with normal noise: 107 of 4000 (2.7%) and 3495 of 4000 (87.4%).
-Ten metrics at once, 6 runs each, no change: some metric called real in 49 of 1000 (normal), 28 (skewed), 48
-(two-peaked) and 52 (outliers) cases, so 5% at most up to the measurement.
+Ten metrics at once, 6 runs each, no change: some metric called real in 50 of 1000 (normal), 27 (skewed), 49
+(two-peaked) and 52 (outliers) cases, so 5% at most up to the measurement. Two modes that move apart, as a cache hit
+at 100 or a miss at 200 against a hit at 103 or a miss at 90, 12 runs each: called faster in 404 of 1000 and slower
+in 1 (the runs drawn ranked higher); the same two modes with no change, called real in 25 of 1000.
 
-Measured on a 4-cpu Intel Xeon @ 2.20GHz, Linux 6.1, on 2026-12-20, with:
+Measured on an Apple M3 Max (16 cpus), macOS 26.6, on 2026-12-21, with:
 
 ```bash
 cargo test --release rates -- --nocapture 2>&1 | grep '^rates'
@@ -70,7 +75,8 @@ cargo test --release rates -- --nocapture 2>&1 | grep '^rates'
 The numbers come from a fixed seed and whole-number counting, so they are the same on any machine. The tests assert at
 least 80% found and at most 1 in 20 wrong.
 
-Checking 256 metrics of 20 runs each takes 0.22 s (release build, same machine).
+Checking 256 metrics of 20 runs each took 0.22 s on a 4-cpu Intel Xeon @ 2.20GHz, Linux 6.1, on 2026-12-20 (release
+build).
 
 ## Build
 
