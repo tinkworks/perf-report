@@ -794,9 +794,17 @@ mod tests {
         TwoPeaked,
         /// Normal, and one run in ten takes ten times the noise longer.
         Outliers,
+        /// Heavy tails both ways, as background load: Student's t with 3 degrees of freedom.
+        HeavyTails,
+        /// Tails as heavy as they come: Cauchy, Student's t with 1 degree of freedom, which has no mean.
+        Cauchy,
     }
 
-    const NOISES: [Noise; 4] = [Noise::Normal, Noise::Skewed, Noise::TwoPeaked, Noise::Outliers];
+    /// The kinds of noise a 10% shift is found in at least 80 times in 100 with 8 runs each.
+    const NOISES: [Noise; 5] = [Noise::Normal, Noise::Skewed, Noise::TwoPeaked, Noise::Outliers, Noise::HeavyTails];
+    /// A run of heavy-tailed noise is at most this many times the noise from 100 (a time 90% off),
+    /// so every value is positive.
+    const TAIL: f64 = 30.0;
     /// Noise is 3% of the value of 100.
     const NOISE: f64 = 3.0;
 
@@ -809,6 +817,16 @@ mod tests {
             }
             Noise::TwoPeaked => (if rng.uniform() < 0.5 { -1.5 } else { 1.5 }) + 0.5 * rng.normal(),
             Noise::Outliers => rng.normal() + if rng.uniform() < 0.1 { 10.0 } else { 0.0 },
+            // `sqrt` is rounded correctly, like `/`, so these too are the same on every machine.
+            Noise::HeavyTails => {
+                let (a, b, c) = (rng.normal(), rng.normal(), rng.normal());
+                (rng.normal() / ((a * a + b * b + c * c) / 3.0).sqrt()).clamp(-TAIL, TAIL)
+            }
+            Noise::Cauchy => {
+                // The ratio of two normals.
+                let d = rng.normal();
+                if d == 0.0 { TAIL } else { (rng.normal() / d).clamp(-TAIL, TAIL) }
+            }
         };
         (100.0 + NOISE * z) * scale
     }
@@ -858,6 +876,20 @@ mod tests {
         }
     }
 
+    /// Cauchy noise is found less often at 8 runs; the test says how often, and at how many runs
+    /// it is found 80 times in 100. Noise is still called a change at most 1 in 20.
+    #[test]
+    fn rates_with_cauchy_noise() {
+        for runs in [RUNS, 11, 12] {
+            let false_calls = changed(Noise::Cauchy, 1.0, runs, 1);
+            let found = changed(Noise::Cauchy, SHIFT, runs, 2);
+            eprintln!("rates Cauchy, {runs} runs: no change called real {false_calls}/{TRIALS}, a 10% shift found {found}/{TRIALS}");
+            assert!(at_most_one_in(false_calls, TRIALS, 20), "{runs} {false_calls}");
+            // 12 runs each are the fewest that find it 80 times in 100.
+            assert_eq!(at_least_percent(found, TRIALS, 80), runs >= 12, "{runs} {found}");
+        }
+    }
+
     #[test]
     fn rates_at_the_fewest_runs() {
         let mut rng = Rng(3);
@@ -876,7 +908,7 @@ mod tests {
 
     #[test]
     fn rates_of_any_of_ten_metrics_called_real_by_chance() {
-        for noise in NOISES {
+        for noise in NOISES.into_iter().chain([Noise::Cauchy]) {
             let mut rng = Rng(4);
             let trials = 1000;
             let mut any = 0;
