@@ -1,16 +1,19 @@
 //! `run`: runs a benchmark on main and on the change in turn, reads the times it prints, and compares them.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
+use crate::child::{self, Stop};
 use crate::compare::{self, Failure, Run};
 use crate::machine;
 use crate::output::{self, Units};
+use crate::program::{self, Program, Runner};
 use crate::report::{Better, Machine, Metric, Report, VERSION, plain};
 use crate::stats;
 
@@ -27,6 +30,7 @@ pub(crate) struct Options {
     pub(crate) wall: bool,
     pub(crate) exit: i32,
     pub(crate) within: u8,
+    pub(crate) timeout: Duration,
     pub(crate) out: Option<PathBuf>,
     pub(crate) command: Vec<String>,
 }
@@ -37,6 +41,10 @@ struct Side {
     program: PathBuf,
     args: Vec<String>,
     directory: Option<PathBuf>,
+    /// Variables for this side alone.
+    environment: Vec<(String, OsString)>,
+    /// The programs that the first run ran: the command itself, if it is a path, and those cargo built.
+    programs: Vec<Program>,
     /// The names of the metrics that the first run printed.
     names: BTreeSet<String>,
     runs: Vec<Run>,
@@ -60,7 +68,16 @@ impl Side {
             }
             directory = Some(at);
         }
-        Ok(Self { name, program, args: words.collect(), directory, names: BTreeSet::new(), runs: Vec::new() })
+        Ok(Self {
+            name,
+            program,
+            args: words.collect(),
+            directory,
+            environment: Vec::new(),
+            programs: Vec::new(),
+            names: BTreeSet::new(),
+            runs: Vec::new(),
+        })
     }
 }
 
@@ -72,33 +89,82 @@ fn no_answer(message: impl Into<String>) -> Failure {
 struct Output {
     took: Duration,
     stdout: String,
-    built: bool,
+    programs: Vec<Program>,
 }
 
-/// Runs the command once and waits for it. It stays in this process's group, so that whoever stops the group, as a
-/// terminal or a build scheduler does, stops it too.
-fn once(side: &Side, exit: i32) -> Result<Output, Failure> {
-    let mut command = Command::new(&side.program);
-    command.args(&side.args).stdin(Stdio::null());
-    if let Some(directory) = &side.directory {
-        command.current_dir(directory);
-    }
-    let started = Instant::now();
-    let out = command.output().map_err(|e| no_answer(format!("can't run {}: {e}", side.program.display())))?;
-    let took = started.elapsed();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.code() != Some(exit) {
-        let lines: Vec<&str> = stderr.lines().collect();
-        let end: Vec<String> = lines[lines.len().saturating_sub(20)..].iter().map(|line| plain(line)).collect();
-        let hint = if out.status.code() == Some(1) { ". If that is how it says something else, give --exit 1" } else { "" };
-        return Err(no_answer(format!("{} failed ({}){hint}\n{}", side.name, out.status, end.join("\n"))));
-    }
-    Ok(Output { took, stdout: String::from_utf8_lossy(&out.stdout).into_owned(), built: built(&stderr) })
+/// What every run needs.
+struct Bench<'a> {
+    options: &'a Options,
+    stop: Stop,
+    runner: Option<Runner>,
 }
 
-/// Whether cargo compiled something.
-fn built(stderr: &str) -> bool {
-    stderr.lines().any(|line| line.trim_start().starts_with("Compiling "))
+impl Bench<'_> {
+    /// Runs the command once and waits for it.
+    fn once(&self, side: &Side) -> Result<Output, Failure> {
+        let mut command = Command::new(&side.program);
+        command.args(&side.args).envs(side.environment.iter().map(|(k, v)| (k, v)));
+        if let Some(runner) = &self.runner {
+            command.envs(runner.environment().iter().map(|(k, v)| (k, v)));
+        }
+        if let Some(directory) = &side.directory {
+            command.current_dir(directory);
+        }
+        let out = child::run(&mut command, self.options.timeout, &self.stop).map_err(|e| no_answer(format!("{}: {e}", side.name)))?;
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.code() != Some(self.options.exit) {
+            let printed = if stderr.trim().is_empty() { &stdout } else { &stderr };
+            let lines: Vec<&str> = printed.lines().collect();
+            let end: Vec<String> = lines[lines.len().saturating_sub(20)..].iter().map(|line| plain(line)).collect();
+            let hint = if out.status.code() == Some(1) { ". If that is how it says something else, give --exit 1" } else { "" };
+            return Err(no_answer(format!("{} failed ({}){hint}\n{}", side.name, out.status, end.join("\n"))));
+        }
+        let mut programs = Vec::new();
+        if side.program.components().count() > 1 {
+            programs.push(Program::read(&side.program).map_err(Failure::NoAnswer)?);
+        }
+        if let Some(runner) = &self.runner {
+            programs.extend(runner.ran().map_err(Failure::NoAnswer)?);
+        }
+        Ok(Output { took: out.took, stdout: stdout.into_owned(), programs })
+    }
+}
+
+fn hashes(programs: &[Program]) -> Vec<u64> {
+    programs.iter().map(|program| program.hash).collect()
+}
+
+/// Refuses sides that differ but ran one and the same file, which cargo does when it takes the change for built
+/// already. Otherwise a line for the report, when there is something to say about what ran.
+fn about_programs(sides: &[Side; 2], options: &Options) -> Result<String, Failure> {
+    let [main, change] = sides;
+    if options.main == options.change || (main.directory.is_some() && main.directory == change.directory) {
+        return Ok("both sides are one build: any difference is noise\n".into());
+    }
+    let asked_for = usize::from(main.program.components().count() > 1);
+    let built = |side: &Side| side.programs[asked_for..].to_vec();
+    // After `--` a side's name is an argument of the program: one program for both is then what was asked for.
+    let builds_differ = main.directory.is_some() || options.command.iter().take_while(|w| *w != "--").any(|w| w.contains(PLACE));
+    if let Some(program) = built(main).iter().find(|program| builds_differ && built(change).contains(program)) {
+        return Err(no_answer(format!(
+            "main and the change both ran {}, so one of them was not built. Give each its own target folder (--target-dir, CARGO_TARGET_DIR)",
+            program.path.display()
+        )));
+    }
+    if main.program == Path::new("cargo") && main.programs.is_empty() {
+        return Ok("cargo didn't say which program it ran, so code that changed between the runs would go unnoticed\n".into());
+    }
+    let same = hashes(&main.programs) == hashes(&change.programs) && main.programs.iter().any(|program| !program.script);
+    if same && builds_differ {
+        return Ok("main and the change ran the same program, byte for byte: what changed is not in it\n".into());
+    }
+    Ok(String::new())
+}
+
+/// Which side goes first in a round: 0 for main. Neither always, nor in any rhythm that the machine's noise could
+/// have too, as main, change, change, main has one of 4 runs: the Thue-Morse sequence.
+fn first_in(round: usize) -> usize {
+    round.count_ones() as usize % 2
 }
 
 /// The metrics of a run: how long it took with `wall`, else the times it printed whose name has one of `only`.
@@ -107,9 +173,12 @@ fn metrics(output: &Output, options: &Options, units: &mut Units) -> Result<Vec<
     if options.wall {
         return Ok(vec![Metric { name: WALL.into(), value: output.took.as_secs_f64() * 1e3, unit: "ms".into(), better }]);
     }
-    let times = output::times(&output.stdout);
+    let (times, unread) = output::times(&output.stdout);
     if times.is_empty() {
-        return Err("prints no time on standard output, such as `parse: 12.3 ms`. To time the command itself, give --wall".into());
+        let unread = if unread.is_empty() { String::new() } else { format!(". Not read: {}", plain(&unread.join("; "))) };
+        return Err(format!(
+            "prints no time on standard output, such as `parse: 12.3 ms`{unread}. To time the command itself, give --wall"
+        ));
     }
     let wanted = |name: &str| options.only.is_empty() || options.only.iter().any(|only| name.contains(only));
     let found: Vec<Metric> = times
@@ -160,16 +229,20 @@ fn keep(report: &Report, file: &str, out: Option<&Path>) -> Result<Run, String> 
 
 /// One run of each side that doesn't count: it builds and fills the caches, and shows what is measured, so that a
 /// comparison that can't be decided stops here.
-fn first_run(sides: &mut [Side; 2], options: &Options, units: &mut Units) -> Result<bool, Failure> {
+/// Returns lines for the report.
+fn first_run(bench: &Bench, sides: &mut [Side; 2], units: &mut Units) -> Result<String, Failure> {
+    let options = bench.options;
     let mut printed = Vec::new();
     let mut took = Duration::ZERO;
     for side in sides.iter_mut() {
-        let output = once(side, options.exit)?;
+        let output = bench.once(side)?;
         eprintln!("first run of {}, not counted: {:.1} s", side.name, output.took.as_secs_f64());
         side.names = names(&metrics(&output, options, units).map_err(|e| no_answer(format!("{} {e}", side.name)))?);
+        side.programs = output.programs;
         took += output.took;
         printed.push(output.stdout);
     }
+    let mut notes = about_programs(sides, options)?;
     let common = sides[0].names.intersection(&sides[1].names).count();
     if common == 0 {
         return Err(no_answer(format!(
@@ -189,7 +262,15 @@ fn first_run(sides: &mut [Side; 2], options: &Options, units: &mut Units) -> Res
     }
     let minutes = took.as_secs_f64() * f64::from(u32::try_from(options.runs).expect("at most 20")) / 60.0;
     eprintln!("{common} metrics; {} runs of each to go, {minutes:.1} minutes if they take as long", options.runs);
-    Ok(printed[0] == printed[1])
+    if options.wall && printed[0] != printed[1] {
+        notes.push_str("main and the change print different output: check that both are right, a faster wrong answer doesn't count\n");
+    }
+    let mut unread: Vec<String> = if options.wall { Vec::new() } else { printed.iter().flat_map(|text| output::times(text).1).collect() };
+    unread.dedup();
+    if !unread.is_empty() {
+        let _ = writeln!(notes, "not read as times, so not compared: {}", plain(&unread.join("; ")));
+    }
+    Ok(notes)
 }
 
 /// Runs the command, main and the change in turn, and returns the comparison to print.
@@ -199,19 +280,29 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
     if let Some(out) = &options.out {
         prepare(out)?;
     }
+    let directories = [sides[0].directory.clone(), sides[1].directory.clone()];
+    if let [Some(main), Some(change)] = &directories
+        && let Some(folders) = program::folders_apart([main, change])
+    {
+        eprintln!("cargo builds both sides in one folder, where it mixes them up: each is built in its own folder below it, from nothing");
+        for (side, folder) in sides.iter_mut().zip(folders) {
+            side.environment = folder;
+        }
+    }
+    let runner = Runner::new(directories[0].as_deref()).map_err(Failure::NoAnswer)?;
+    let bench = Bench { options, stop: Stop::on_signals().map_err(Failure::NoAnswer)?, runner };
     let mut units = Units::default();
-    let same_output = first_run(&mut sides, options, &mut units)?;
+    let notes = first_run(&bench, &mut sides, &mut units)?;
     let mut loads = Vec::new();
     for round in 0..options.runs {
-        // Main first, then the change first, so that neither always comes second.
-        for side in [round % 2, 1 - round % 2] {
+        for side in [first_in(round), 1 - first_in(round)] {
             let side = &mut sides[side];
             let load = machine::load().map_err(Failure::NoAnswer)?;
-            let output = once(side, options.exit)?;
+            let output = bench.once(side)?;
             eprintln!("run {} of {}, {}: {:.1} s, load {load:.1}", round + 1, options.runs, side.name, output.took.as_secs_f64());
-            if output.built {
+            if hashes(&output.programs) != hashes(&side.programs) {
                 return Err(no_answer(format!(
-                    "cargo compiled {} again in run {}: its code changed meanwhile, so the runs are of two builds",
+                    "{} ran another program in run {} than in its first run: it was built again meanwhile, so the runs are of two builds",
                     side.name,
                     round + 1
                 )));
@@ -236,10 +327,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
     let answer = compare::compare(main.runs, change.runs, Some(options.within))?;
     let mut text = answer.text;
     text.push_str(&about_load(&loads, machine.cpus, answer.hidden));
-    if options.wall && !same_output {
-        let _ =
-            writeln!(text, "main and the change print different output: check that both are right, a faster wrong answer doesn't count");
-    }
+    text.push_str(&notes);
     if let Some(out) = &options.out {
         let _ = writeln!(
             text,
@@ -284,10 +372,16 @@ mod tests {
         assert!(failure.message().contains("no/such/place (--change) is not a directory"), "{}", failure.message());
     }
 
+    /// Noise with a rhythm of 2 or 4 runs must meet both sides alike: main always first, or main, change, change,
+    /// main, gives one side the slow runs.
     #[test]
-    fn a_build_is_seen_in_cargos_messages() {
-        assert!(built("   Compiling rok v0.1.0 (/x)\n    Finished `bench` profile\n"));
-        assert!(!built("    Finished `bench` profile [optimized] target(s) in 0.03s\n     Running bench/parse.rs\n"));
+    fn no_side_has_a_fixed_place_in_a_rhythm() {
+        let main_at: Vec<usize> = (0..8).map(|round| 2 * round + first_in(round)).collect();
+        for rhythm in [2, 4, 8] {
+            for place in 0..rhythm {
+                assert_eq!(main_at.iter().filter(|&at| at % rhythm == place).count(), 8 / rhythm, "{rhythm} {main_at:?}");
+            }
+        }
     }
 
     #[test]

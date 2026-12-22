@@ -1,14 +1,18 @@
 //! Compares a change's performance numbers with main's, and says which differences are real.
 
+mod child;
 mod compare;
 mod machine;
 mod output;
+mod program;
 mod report;
 mod run;
 mod stats;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -69,6 +73,9 @@ enum Command {
         /// Say "can't tell" instead of "no real difference" when the noise could hide a change of more than this.
         #[arg(long, default_value_t = 5, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
         within: u8,
+        /// Stop a run, and everything it started, after this many seconds.
+        #[arg(long, default_value_t = 1800, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86400))]
+        timeout: u64,
         /// Keep each run's report here, in a new or empty directory.
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
@@ -79,12 +86,17 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|first| first == program::AS_RUNNER) {
+        return program::as_runner(&args[1..]);
+    }
     let result = match Cli::parse().command {
         Command::Compare { main, change, within } => {
             compare::read_runs(&main, &change).and_then(|(main, change)| compare::compare(main, change, within)).map(|answer| answer.text)
         }
-        Command::Run { main, change, runs, only, wall, exit, within, out, command } => {
-            run::run(&run::Options { main, change, runs, only, wall, exit, within, out, command })
+        Command::Run { main, change, runs, only, wall, exit, within, timeout, out, command } => {
+            let timeout = Duration::from_secs(timeout);
+            run::run(&run::Options { main, change, runs, only, wall, exit, within, timeout, out, command })
         }
     };
     match result {

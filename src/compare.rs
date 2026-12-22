@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::report::{Better, Machine, Report};
-use crate::stats::{self, Decision, MAX_RUNS, More, Samples, Share, Verdict};
+use crate::stats::{self, Decision, MAX_RUNS, More, Range, Samples, Verdict};
 
 /// Why there is no comparison, and the exit code that says so.
 #[derive(Debug, PartialEq, Eq)]
@@ -161,11 +161,8 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
     let mut out = String::new();
     let _ = writeln!(out, "{} runs of main, {} of the change, on {}", main.runs.len(), change.runs.len(), machine.describe());
     let _ = writeln!(out, "median ±spread (median absolute deviation) of the runs; faster and slower mean better and worse");
-    let _ = writeln!(
-        out,
-        "the percentage is the typical difference of a run of the change from a run of main (the median of every pair), as a share of main's median"
-    );
-    let _ = writeln!(out, "in brackets, the range that difference is in with 95% confidence, for each metric alone");
+    let _ = writeln!(out, "the percentage is how much more a run of the change typically is than a run of main (the median of every pair)");
+    let _ = writeln!(out, "in brackets, its 95% confidence interval, for each metric alone");
     let mut counts = [0_usize; 5];
     let mut hidden_metrics = 0;
     for (name, s) in &series {
@@ -175,17 +172,17 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
             let _ = writeln!(out, "{name}: NOT COMPARED, only in the reports of {only} ({n} runs)");
             continue;
         };
-        let Decision { verdict, main: m, change: c, shift, medians, interval, other_way, more } = decisions[i];
-        let hidden = within.filter(|&limit| {
-            let bounded = interval.is_some_and(|(low, high)| low.within(limit) && high.within(limit));
-            verdict == Verdict::NoRealDifference && !bounded
-        });
+        let Decision { verdict, main: m, change: c, percent, medians, range, other_way, more } = decisions[i];
+        let hidden = within.filter(|&limit| verdict == Verdict::NoRealDifference && !stats::rules_out_more_than(&samples[i], limit));
         let verdict = if hidden.is_some() { Verdict::CantTell } else { verdict };
         counts[verdict as usize] += 1;
         let unit = &s.unit;
-        let percent_of_main = |by: Share| by.percent().map(|percent| format!("{}%", significant(percent, true)));
-        let range = interval.and_then(|(low, high)| Some(format!("{} to {}", percent_of_main(low)?, percent_of_main(high)?)));
-        let mut percent = percent_of_main(shift).map_or_default(|p| format!(", {p}"));
+        let signed = |percent: f64| format!("{}%", significant(percent, true));
+        let range = range.map(|range| match range {
+            Range::Percent(low, high) => format!("{} to {}", signed(low), signed(high)),
+            Range::Difference(low, high) => format!("{} to {} {unit}", number(low), number(high)),
+        });
+        let mut percent = percent.map_or_default(|p| format!(", {}", signed(p)));
         if let Some(range) = &range {
             let _ = write!(percent, " [{range}]");
         }
@@ -200,7 +197,7 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
             number(c.spread),
         );
         if other_way {
-            let by = percent_of_main(medians).unwrap_or_else(|| number(c.median - m.median));
+            let by = medians.percent().map_or_else(|| number(c.median - m.median), signed);
             let _ = writeln!(
                 out,
                 "    the medians moved the other way ({by}): the runs fall in groups that moved differently, and at \
@@ -348,7 +345,7 @@ mod tests {
         let metric = |v: f64| format!(r#"{{"name":"balance","value":{v:e},"unit":"units","better":"higher"}}"#);
         let side = |file: &str, v: f64| (0..5).map(|i| run(&format!("{file}{i}"), 4, &metric(v))).collect::<Vec<Run>>();
         let out = compare(side("main", -1.7e308), side("change", 1.7e308)).expect("compare");
-        assert!(out.contains("balance: FASTER") && out.contains(", +200% [+200% to +200%]"), "{out}");
+        assert!(out.contains("balance: FASTER") && out.contains(", +200%\n"), "{out}");
         assert!(!out.contains("inf"), "{out}");
     }
 
@@ -359,7 +356,7 @@ mod tests {
         assert!(compare(runs("main", &main), runs("change", &change)).expect("compare").contains("parse: NO REAL DIFFERENCE"));
         let out = within(runs("main", &main), runs("change", &change), Some(5)).expect("compare");
         assert!(out.contains("parse: CAN'T TELL"), "{out}");
-        assert!(out.contains("moved by more than 5%: it could have moved anywhere from -14.0% to +14.0%"), "{out}");
+        assert!(out.contains("moved by more than 5%: it could have moved anywhere from -12.7% to +14.7%"), "{out}");
         assert!(out.contains("0 no real difference, 1 can't tell"), "{out}");
         // Quiet runs show that it moved by less, and a difference that is real stays so.
         let quiet = |by: f64| [100.0, 100.1, 99.9, 100.2, 99.8].map(|v| v * by).to_vec();

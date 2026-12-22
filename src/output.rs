@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The units read, what the report calls them, and the power of ten of a second.
-const UNITS: [(&str, &str, i32); 8] = [
+const UNITS: &[(&str, &str, i32)] = &[
     ("ps", "ps", -12),
     ("ns", "ns", -9),
     ("us", "us", -6),
@@ -13,7 +13,13 @@ const UNITS: [(&str, &str, i32); 8] = [
     ("\u{b5}s", "us", -6),
     ("\u{3bc}s", "us", -6),
     ("ms", "ms", -3),
+    ("nanoseconds", "ns", -9),
+    ("microseconds", "us", -6),
+    ("milliseconds", "ms", -3),
+    ("seconds", "s", 0),
+    ("second", "s", 0),
     ("secs", "s", 0),
+    ("sec", "s", 0),
     ("s", "s", 0),
 ];
 
@@ -42,6 +48,9 @@ impl Units {
     }
 }
 
+/// Longer units, which aren't read: `1m 10s` is two of them for one time.
+const LONGER: [&str; 6] = ["minutes", "minute", "mins", "hours", "hour", "h"];
+
 /// A time found in a line, and the bytes it takes.
 struct Found {
     start: usize,
@@ -51,10 +60,31 @@ struct Found {
     power: i32,
 }
 
-/// The times in `line`: digits, with commas and a fraction or not, then a unit of time. Not a part of a longer
+/// `digits` without its commas, which must each have three digits after them: `1,5` is one and a half in some
+/// places, and not 15.
+fn without_commas(digits: &str) -> Option<String> {
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    let grouped = !whole.contains(',') || ((1..=3).contains(&first.len()) && groups.all(|group| group.len() == 3));
+    let plain = digits.replace(',', "");
+    (grouped && !fraction.contains(',') && plain.parse::<f64>().is_ok()).then_some(plain)
+}
+
+/// `line` without the escape sequences that color it.
+fn without_colors(line: &str) -> String {
+    let mut parts = line.split("\u{1b}[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').strip_prefix('m').unwrap_or(part));
+    }
+    out
+}
+
+/// The times in `line`, and what looks like a time and can't be read. A time is digits, with commas and a fraction or not, then a unit of time. Not a part of a longer
 /// word or number, not a rate such as `3 s/MB` (but `ns/iter` and `ns/op` are times), and not a spread (`± 3 ms`).
-fn times_in(line: &str) -> Vec<Found> {
-    let mut found = Vec::new();
+fn times_in(line: &str) -> (Vec<Found>, Vec<String>) {
+    let (mut found, mut unread) = (Vec::new(), Vec::new());
     let mut at = 0;
     while let Some(start) = line[at..].find(|c: char| c.is_ascii_digit()).map(|i| at + i) {
         let number = line[start..].find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').map_or(line.len(), |i| start + i);
@@ -62,6 +92,22 @@ fn times_in(line: &str) -> Vec<Found> {
         let before = line[..start].trim_end_matches(' ');
         let glued = line[..start].ends_with(|c: char| c.is_alphanumeric() || "_-.+".contains(c));
         let rest = line[number..].trim_start();
+        let ends = |after: &str| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        // `1m 10s` and `1m10s`: a part of a time can't stand for it.
+        let minutes = line[number..].strip_prefix('m').map(str::trim_start).filter(|after| {
+            let seconds = after.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            seconds.len() < after.len() && seconds.strip_prefix('s').is_some_and(ends)
+        });
+        let longer = LONGER.iter().find(|unit| rest.strip_prefix(**unit).is_some_and(ends));
+        if !glued
+            && let Some(end) = minutes
+                .map(|after| after.find('s').map_or(line.len(), |s| line.len() - after.len() + s + 1))
+                .or(longer.map(|unit| line.len() - rest.len() + unit.len()))
+        {
+            unread.push(line[start..end].to_string());
+            at = end;
+            continue;
+        }
         let Some(&(text, unit, power)) = UNITS.iter().find(|(text, ..)| {
             rest.strip_prefix(text).is_some_and(|after| {
                 !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -70,15 +116,21 @@ fn times_in(line: &str) -> Vec<Found> {
         }) else {
             continue;
         };
-        let digits = line[start..number].replace(',', "");
         let end = line.len() - rest.len() + text.len();
         at = end;
-        if glued || before.ends_with('±') || before.ends_with("+/-") || digits.parse::<f64>().is_err() {
+        if glued || before.ends_with('±') || before.ends_with("+/-") {
             continue;
         }
+        let Some(digits) = without_commas(&line[start..number]) else {
+            // `1.2.3 ms` is no number at all.
+            if line[start..number].contains(',') {
+                unread.push(line[start..end].to_string());
+            }
+            continue;
+        };
         found.push(Found { start, end, digits, unit, power });
     }
-    found
+    (found, unread)
 }
 
 /// `text` as a name: without what is in parentheses, runs of spaces, and the punctuation around it.
@@ -97,15 +149,17 @@ fn name(text: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(punctuation).to_string()
 }
 
-/// Every time `output` prints, each under a name of its own: a name seen before gets ` #2`, ` #3`.
-pub(crate) fn times(output: &str) -> Vec<Time> {
+/// Every time `output` prints, each under a name of its own: a name seen before gets ` #2`, ` #3`. With them, what
+/// looks like a time and isn't read.
+pub(crate) fn times(output: &str) -> (Vec<Time>, Vec<String>) {
     let mut all = Vec::new();
     let mut taken = BTreeSet::new();
-    let mut last_line = "";
-    for line in output.lines() {
+    let mut unread = Vec::new();
+    let mut last_line = String::new();
+    for line in output.lines().map(without_colors) {
         // How long libtest took is not a benchmark's time.
         if !line.trim_start().starts_with("test result:") {
-            for (label, found) in named(line, last_line) {
+            for (label, found) in named(&line, &last_line, &mut unread) {
                 let label = if label.is_empty() { "time".to_string() } else { label };
                 let mut unique = label.clone();
                 let mut n = 2;
@@ -120,20 +174,22 @@ pub(crate) fn times(output: &str) -> Vec<Time> {
             last_line = line;
         }
     }
-    all
+    (all, unread)
 }
 
-fn named(line: &str, last_line: &str) -> Vec<(String, Found)> {
-    let mut found = times_in(line);
+fn named(line: &str, last_line: &str, unread: &mut Vec<String>) -> Vec<(String, Found)> {
     // Criterion: the bounds of the estimate and the estimate, which is the middle one. A long name has the line
     // before to itself.
     if let Some((before, after)) = line.split_once("time:")
         && after.trim_start().starts_with('[')
+        && let (mut found, _) = times_in(after)
         && found.len() == 3
     {
         let label = if before.trim().is_empty() { name(last_line) } else { name(before) };
         return vec![(label, found.swap_remove(1))];
     }
+    let (mut found, not_read) = times_in(line);
+    unread.extend(not_read);
     // libtest's `#[bench]`: what follows the time is its spread.
     if let Some((label, _)) = line.trim_start().strip_prefix("test ").and_then(|rest| rest.split_once(" ... bench:")) {
         found.truncate(1);
@@ -170,7 +226,7 @@ mod tests {
     use super::*;
 
     fn read(output: &str) -> Vec<(String, String)> {
-        times(output).into_iter().map(|t| (t.name, format!("{} {}", t.digits, t.unit))).collect()
+        times(output).0.into_iter().map(|t| (t.name, format!("{} {}", t.digits, t.unit))).collect()
     }
 
     fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -250,10 +306,33 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 1 measured; 0 filtered out; fini
         assert_eq!(read("load in 12 ns/op"), pairs(&[("load in", "12 ns")]));
     }
 
+    /// From the review of #19: a comma for a decimal point was dropped, `1m 10s` was 10 s, and other words for a unit
+    /// were passed over without a word.
+    #[test]
+    fn a_time_that_cant_be_read_is_named_and_not_guessed() {
+        assert_eq!(read("a: 1,234,567.5 ns"), pairs(&[("a", "1234567.5 ns")]));
+        assert_eq!(read("a: 1.2 seconds, b 3 sec"), pairs(&[("a", "1.2 s"), ("a: b", "3 s")]));
+        for (line, unread) in
+            [("a: 1,5 ms", "1,5 ms"), ("a: 1m 10s", "1m 10s"), ("a: 1m10.5s, done", "1m10.5s"), ("a: 2 minutes", "2 minutes")]
+        {
+            assert_eq!(times(line), (Vec::new(), vec![unread.to_string()]), "{line}");
+        }
+        // A label that ends in a number, and minimum.
+        assert_eq!(read("fib 20 min 3 ms"), pairs(&[("fib 20 min", "3 ms")]));
+        assert_eq!(times("fib 20 min 3 ms").1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn colors_and_a_time_in_criterions_name_dont_matter() {
+        assert_eq!(read("lex: \u{1b}[1;32m5 ms\u{1b}[0m"), pairs(&[("lex", "5 ms")]));
+        let line = "sleep 10 ms             time:   [10.1 ms 10.2 ms 10.3 ms]";
+        assert_eq!(read(line), pairs(&[("sleep 10 ms", "10.2 ms")]));
+    }
+
     #[test]
     fn a_name_keeps_the_unit_it_was_first_seen_in() {
         let mut units = Units::default();
-        let mut convert = |text: &str| units.convert(&times(text)[0]);
+        let mut convert = |text: &str| units.convert(&times(text).0[0]);
         assert_eq!(convert("parse 999.5 us"), (999.5, "us"));
         // Moving the decimal point rounds nothing: 1.0012 * 1000 in floating point is 1001.1999999999999.
         assert_eq!(convert("parse 1.0012 ms"), (1001.2, "us"));

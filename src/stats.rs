@@ -72,18 +72,28 @@ pub(crate) struct Decision {
     pub(crate) verdict: Verdict,
     pub(crate) main: Summary,
     pub(crate) change: Summary,
-    /// The typical difference of a run of the change from a run of main: the median of the
-    /// differences of every pair (the Hodges-Lehmann shift).
-    pub(crate) shift: Share,
+    /// How much more a run of the change typically is than a run of main, in percent. For positive values,
+    /// the median of the ratios of every pair; otherwise the shift as a share of main's median, if that isn't 0.
+    pub(crate) percent: Option<f64>,
     /// The difference of the medians.
     pub(crate) medians: Share,
-    /// The 95% interval of the shift, for this metric alone. `None` with too few runs for one.
-    pub(crate) interval: Option<(Share, Share)>,
+    /// The 95% interval of that difference, for this metric alone. `None` with too few runs for one.
+    pub(crate) range: Option<Range>,
     /// The medians moved the other way from the verdict: the runs fall in groups that moved
     /// differently, such as a cache hit that got slower and a miss that got faster.
     pub(crate) other_way: bool,
     /// For "can't tell", what it would take to tell.
     pub(crate) more: Option<More>,
+}
+
+/// A 95% interval, from its low to its high end. For printing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Range {
+    /// Of the ratio of the change to main, as the percentage more. For positive values.
+    Percent(f64, f64),
+    /// Of the difference, in the metric's unit. A percentage would need main's true median, which the runs don't
+    /// give, and values that can be 0 or less have no ratio.
+    Difference(f64, f64),
 }
 
 /// A difference as a share of main's median, kept as two whole numbers in one unit, so that values near
@@ -100,12 +110,6 @@ impl Share {
         #[expect(clippy::cast_precision_loss, reason = "rounded to be printed")]
         let (by, of) = (self.by as f64, self.of.abs() as f64);
         (self.of != 0).then(|| by / of * 100.0)
-    }
-
-    /// Whether the difference is at most `percent` of main's median, either way.
-    pub(crate) fn within(self, percent: u8) -> bool {
-        // The values fit in MAX_SPAN_BITS and a few bits, which leaves room for a percentage.
-        self.by.abs() * 100 <= i128::from(percent) * self.of.abs()
     }
 }
 
@@ -389,25 +393,20 @@ fn exact_median(values: &[i128]) -> i128 {
     if sorted.len() % 2 == 1 { sorted[mid] } else { i128::midpoint(sorted[mid - 1], sorted[mid]) }
 }
 
-/// The differences of every run of the change from every run of main, sorted. Exact: the values are
-/// multiples of 4, so the midpoint of two differences is whole.
-fn exact_differences(main: &[i128], change: &[i128]) -> Vec<i128> {
-    let mut differences: Vec<i128> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
-    differences.sort_unstable();
-    differences
-}
-
-/// The median of the differences: the Hodges-Lehmann shift, the estimate that goes with the rank test.
+/// The median of the differences of every run of the change from every run of main: the Hodges-Lehmann shift, the
+/// estimate that goes with the rank test. Exact: the values are multiples of 4, so the midpoint of two differences is
+/// whole.
 fn exact_shift(main: &[i128], change: &[i128]) -> i128 {
-    exact_median(&exact_differences(main, change))
+    let differences: Vec<i128> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
+    exact_median(&differences)
 }
 
 /// How many of the ways to deal all-different values into `n` and `m` have each number of pairs out of order
 /// (the null distribution of the Mann-Whitney U): `[u]` for `u` pairs.
-fn deals_by_pairs(n: usize, m: usize) -> Vec<u128> {
+fn deals_by_pairs(n: usize, m: usize) -> Vec<u64> {
     let pairs = n * m;
     // ways[k][u]: the ways to deal k of the values so far to the side of n, with u pairs.
-    let mut ways = vec![vec![0_u128; pairs + 1]; n + 1];
+    let mut ways = vec![vec![0_u64; pairs + 1]; n + 1];
     ways[0][0] = 1;
     for i in 1..=n + m {
         for k in (1..=n.min(i)).rev() {
@@ -423,19 +422,71 @@ fn deals_by_pairs(n: usize, m: usize) -> Vec<u128> {
     ways.pop().expect("n + 1 rows")
 }
 
-/// Which of the sorted differences of `n` runs from `m` bound the shift with 95% confidence: this many
-/// from each end, counted from 1. Between them are the shifts that the exact rank test wouldn't refuse at 1
-/// in 20, for values that are all different; with ties the interval covers the shift more often than it says.
+/// Which of the sorted differences, or ratios, of `n` runs from `m` bound the true one with 95% confidence: this
+/// many from each end, counted from 1. Between them are the values that the exact rank test wouldn't refuse at 1
+/// in 20, for values that are all different; with ties the interval covers the true one more often than it says.
 /// `None` when so few runs bound nothing.
 fn interval_rank(n: usize, m: usize) -> Option<usize> {
     let total = choices(n, m);
     let mut tail = 0;
     // One in 40 on each side.
     let rank = deals_by_pairs(n, m).into_iter().take_while(|&ways| {
-        tail += ways;
+        tail += u128::from(ways);
         tail * 2 * ALPHA_ONE_IN <= total
     });
     Some(rank.count()).filter(|&rank| rank > 0)
+}
+
+fn all_positive(s: &Samples) -> bool {
+    s.main.iter().chain(s.change).all(|&v| v > 0.0)
+}
+
+/// What [`Decision::range`] is.
+fn range(s: &Samples) -> Option<Range> {
+    range_at(s, interval_rank(s.main.len(), s.change.len())?)
+}
+
+/// The same, from the `rank`-th pair of each end.
+fn range_at(s: &Samples, rank: usize) -> Option<Range> {
+    let ends = |pair: fn(f64, f64) -> f64| {
+        let all = pairs(s, pair);
+        (all[rank - 1], all[all.len() - rank])
+    };
+    if all_positive(s) {
+        let (low, high) = ends(|main, change| change / main);
+        return Some(Range::Percent((low - 1.0) * 100.0, (high - 1.0) * 100.0));
+    }
+    let (low, high) = ends(|main, change| change - main);
+    // Near the largest `f64` a difference may have none.
+    (low.is_finite() && high.is_finite()).then_some(Range::Difference(low, high))
+}
+
+/// `pair` of every run of main and every run of the change, sorted.
+fn pairs(s: &Samples, pair: fn(f64, f64) -> f64) -> Vec<f64> {
+    let mut all: Vec<f64> = s.main.iter().flat_map(|&main| s.change.iter().map(move |&change| pair(main, change))).collect();
+    all.sort_by(f64::total_cmp);
+    all
+}
+
+/// Whether the 95% interval lies within `percent` either way, so that a larger change is ruled out. Decided with
+/// whole numbers: an end of the interval is over a limit when enough pairs are. Values that aren't all positive are held
+/// against that percentage of main's median. `false` if the values can't be compared exactly.
+pub(crate) fn rules_out_more_than(s: &Samples, percent: u8) -> bool {
+    let (Some((main, change)), Some(rank)) = (exact(s.main, s.change), interval_rank(s.main.len(), s.change.len())) else {
+        return false;
+    };
+    let limit = i128::from(percent);
+    let median = exact_median(&main).abs();
+    let positive = all_positive(s);
+    let over = |up: bool| {
+        let sign = if up { 1 } else { -1 };
+        main.iter()
+            .flat_map(|&m| change.iter().map(move |&c| (m, c)))
+            // The values fit in MAX_SPAN_BITS and a few bits, which leaves room for a percentage.
+            .filter(|&(m, c)| (c - m) * sign * 100 > limit * if positive { m } else { median })
+            .count()
+    };
+    over(true) < rank && over(false) < rank
 }
 
 /// Whether the shift of [`exact_shift`] is a difference worth naming and larger than main's own
@@ -488,17 +539,19 @@ pub(crate) fn decide(samples: &[Samples]) -> Result<Vec<Decision>, usize> {
                 more_for_ties(s.main, s.change, samples.len())
             }
         });
-        let differences = exact_differences(&main, &change);
         let share = |by: i128| Share { by, of: main_median };
-        let interval = interval_rank(main.len(), change.len())
-            .map(|rank| (share(differences[rank - 1]), share(differences[differences.len() - rank])));
+        let percent = if all_positive(s) {
+            Some((median_of_sorted(&pairs(s, |main, change| change / main)) - 1.0) * 100.0)
+        } else {
+            share(exact_shift(&main, &change)).percent()
+        };
         decisions.push(Decision {
             verdict,
             main: summarize(s.main),
             change: summarize(s.change),
-            shift: share(exact_median(&differences)),
+            percent,
             medians: share(median_shift),
-            interval,
+            range: range(s),
             other_way,
             more,
         });
@@ -664,7 +717,7 @@ mod tests {
         let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
         assert_eq!(d.verdict, Verdict::Faster);
         // The median of the 400 differences is 90 - 100: the change is 10 lower than main's median of 100.
-        assert_eq!(d.shift.percent().map(f64::to_bits), Some((-10.0_f64).to_bits()));
+        assert!(d.percent.is_some_and(|p| (p + 10.0).abs() < 1e-9), "{d:?}");
         assert!(d.other_way, "the medians went up by 3");
         // Higher is better: the same runs are slower, never faster.
         let higher = decide(&[Samples { main: &main, change: &change, better: Better::Higher }]).expect("exact")[0];
@@ -727,7 +780,8 @@ mod tests {
     fn issue_17_values_near_the_largest_have_a_share_and_a_spread() {
         let (main, change) = ([-1.6e308, -1.5e308, -1.6e308, -1.5e308, -1.6e308], [1.6e308; 5]);
         let d = decide(&[Samples { main: &main, change: &change, better: Better::Higher }]).expect("exact")[0];
-        assert_eq!(d.shift.percent().map(f64::round), Some(200.0));
+        assert_eq!(d.percent.map(f64::round), Some(200.0));
+        assert_eq!(d.range, None, "the difference has no `f64`");
         assert_eq!(d.medians.percent().map(f64::round), Some(200.0));
         let s = summarize(&[-1.7e308, -1.7e308, 1.7e308, 1.7e308, 1.0e308]);
         assert!(s.spread.is_finite() && s.median.is_finite(), "{s:?}");
@@ -751,17 +805,60 @@ mod tests {
         for _ in 0..500 {
             let (main, change) = (sample(&mut rng, Noise::Normal, 1.0, 6), sample(&mut rng, Noise::Normal, 1.04, 7));
             let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
-            let (low, high) = d.interval.expect("enough runs");
-            assert_eq!(low.by > 0 || high.by < 0, rank_test(&main, &change).p.within_alpha_over(1), "{main:?} {change:?}");
-            assert!(low.by <= d.shift.by && d.shift.by <= high.by);
+            let Some(Range::Percent(low, high)) = d.range else { panic!("a range: {d:?}") };
+            assert_eq!(low > 0.0 || high < 0.0, rank_test(&main, &change).p.within_alpha_over(1), "{main:?} {change:?}");
+            assert!(d.percent.is_some_and(|p| low <= p && p <= high), "{d:?}");
         }
     }
 
     #[test]
-    fn a_share_is_within_a_percentage_exactly() {
-        assert!(Share { by: -5, of: 100 }.within(5) && !Share { by: 6, of: 100 }.within(5));
-        assert!(Share { by: 0, of: 0 }.within(5) && !Share { by: 1, of: 0 }.within(5));
-        assert_eq!(Share { by: 1, of: 0 }.percent(), None);
+    fn both_ends_of_the_range_must_be_within_the_limit() {
+        let within = |main: &[f64], change: &[f64]| rules_out_more_than(&Samples { main, change, better: Better::Lower }, 5);
+        let main = [100.0; 4];
+        // With 4 runs of each the ends are the least and the greatest of the pairs.
+        assert!(within(&main, &[95.0, 100.0, 100.0, 105.0]), "exactly 5% is within");
+        assert!(!within(&main, &[99.0, 100.0, 100.0, 106.0]), "the high end is not");
+        assert!(!within(&main, &[94.0, 100.0, 100.0, 101.0]), "the low end is not");
+        assert!(!within(&[100.0; 3], &[100.0; 3]), "too few runs bound nothing");
+        // With a 0 there is no ratio.
+        assert!(within(&[0.0; 4], &[0.0; 4]) && !within(&[0.0; 4], &[0.0, 0.0, 0.0, 1.0]));
+        let range = |main: &[f64], change: &[f64]| range(&Samples { main, change, better: Better::Lower });
+        assert_eq!(range(&[0.0; 4], &[0.0, 0.0, 0.0, 1.0]), Some(Range::Difference(0.0, 1.0)));
+        assert_eq!(range(&main, &[50.0, 100.0, 100.0, 200.0]), Some(Range::Percent(-50.0, 100.0)));
+    }
+
+    /// How often the printed range has the true typical ratio in it: the median of the ratios of all the runs there
+    /// could be. When the change multiplies every run, noise and all, that is the rank test's own level, 95% or a
+    /// little over. When it moves the runs and their noise stays as wide, it is near that. How large the noise is
+    /// makes no difference to the first: it is the same factor on both sides of every comparison.
+    #[test]
+    fn rates_of_the_range_having_the_true_change() {
+        for noise in [Noise::Normal, Noise::Skewed] {
+            for ratio in [0.5, 1.1, 2.0, 4.0] {
+                let mut rng = Rng(9);
+                let mut run = |center: f64, scale: f64| center + (draw(&mut rng, noise, 1.0) - 100.0) * scale;
+                let mut ratios: Vec<f64> = (0..50_001).map(|_| run(100.0 * ratio, 1.0) / run(100.0, 1.0)).collect();
+                ratios.sort_by(f64::total_cmp);
+                let typical = median_of_sorted(&ratios);
+                for runs in [4, 8, 20] {
+                    let rank = interval_rank(runs, runs).expect("enough runs");
+                    let (mut multiplied, mut moved) = (0, 0);
+                    for _ in 0..TRIALS {
+                        let main: Vec<f64> = (0..runs).map(|_| run(100.0, 1.0)).collect();
+                        let mut covers = |scale: f64, truth: f64| {
+                            let change: Vec<f64> = (0..runs).map(|_| run(100.0 * ratio, scale)).collect();
+                            let range = range_at(&Samples { main: &main, change: &change, better: Better::Lower }, rank);
+                            matches!(range, Some(Range::Percent(low, high)) if (low..=high).contains(&((truth - 1.0) * 100.0)))
+                        };
+                        multiplied += usize::from(covers(ratio, ratio));
+                        moved += usize::from(covers(1.0, typical));
+                    }
+                    eprintln!("rates of the range, {noise:?}, {ratio} times, {runs} runs: {multiplied} and {moved} of {TRIALS}");
+                    assert!(at_most_the_tests_level(TRIALS - multiplied, TRIALS, runs), "{noise:?} {ratio} {runs}: {multiplied}");
+                    assert!(at_least_percent(moved, TRIALS, 90), "{noise:?} {ratio} {runs}: {moved}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1009,7 +1106,10 @@ mod tests {
     /// The same against the rank test's own level with `runs` of each and one metric, which is under 1 in 20:
     /// the share of all deals of all-different values that it calls real.
     fn at_most_the_tests_level(count: usize, trials: usize, runs: usize) -> bool {
-        let real = 2 * deals_by_pairs(runs, runs)[..interval_rank(runs, runs).expect("enough runs")].iter().sum::<u128>();
+        let real = 2 * deals_by_pairs(runs, runs)[..interval_rank(runs, runs).expect("enough runs")]
+            .iter()
+            .map(|&ways| u128::from(ways))
+            .sum::<u128>();
         let expected = (trials as u128 * real).div_ceil(choices(runs, runs));
         count as u128 <= expected + 3 * expected.isqrt()
     }

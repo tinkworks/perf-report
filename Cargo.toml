@@ -12,6 +12,8 @@ publish = false
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# Waits for signals without `unsafe`: the benchmark is stopped with perf-report.
+signal-hook = { version = "0.4", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
