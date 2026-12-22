@@ -41,6 +41,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having done something.
 - `src/report.rs`: reads and checks a report. `docs/report.schema.json` says the same, and a test keeps them in step.
 - `src/compare.rs`: `compare`: reads the sides, refuses mixed machines and units and one file twice, prints the verdicts. Exit codes are in the README.
+- `src/run.rs`: `run`: runs the command for both sides in turn, writes a report of each run, and gives them to `compare`.
+- `src/output.rs`: finds the times a benchmark prints. A new harness gets a test with its real output.
+- `src/machine.rs`: the machine's kind and its load, from `sysctl` or `/proc`.
 - `src/stats.rs`: the rule that decides (exact rank test, Holm, smallest effect) and its rate tests. The reasons are in
   `docs/statistics.md`; change them together.
 - `tests/cli.rs`: runs the built binary.
@@ -48,10 +51,10 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Next
 
-From tinkworks/mek#466, in this order. Steps 1 to 3 are done: the report format (`docs/report.md`), `compare`
-(`docs/statistics.md`) and the refusal of different kinds of machine.
+From tinkworks/mek#466, in this order. Steps 1 to 4 are done: the report format (`docs/report.md`), `compare`
+(`docs/statistics.md`), the refusal of different kinds of machine, and a first `run` (README). `run` doesn't yet read
+report files that tests write, or hyperfine's and Criterion's own files (#14), or use the pairs of its runs.
 
-4. `run`: run the named tests a number of times in the release profile, and collect their reports.
 5. Counts: allocations, and instructions where the machine allows reading them.
 6. Limits per metric, off by default. Then `bench()` in mek, which gives it a quiet machine of a fixed size, then
    releases.

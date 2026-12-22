@@ -142,3 +142,95 @@ fn an_unknown_field_is_written_out() {
     assert!(message.contains("unknown field"), "{message}");
     assert!(!message.contains('\u{1b}'), "{message:?}");
 }
+
+/// A side of `run`: a directory whose "benchmark" is `cat times.txt`, so that every run prints the same.
+fn side(dir: &Path, name: &str, times: &str) -> PathBuf {
+    let side = dir.join(name);
+    fs::create_dir_all(&side).expect("create side");
+    fs::write(side.join("times.txt"), times).expect("write times");
+    side
+}
+
+/// `perf-report run --main MAIN --change CHANGE` with more words.
+fn run(main: &Path, change: &Path, more: &[&str]) -> Output {
+    let mut args = vec![Path::new("run"), Path::new("--main"), main, Path::new("--change"), change];
+    args.extend(more.iter().map(Path::new));
+    perf_report(&args)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn run_compares_what_a_benchmark_prints_and_keeps_reports_that_compare_reads() {
+    let d = dir("run");
+    let main = side(&d, "main", "parse: min 9.5 ms  median 10 ms\nlex:   2 ms\n");
+    let change = side(&d, "change", "parse: min 9.5 ms  median 12 ms\nlex:   2 ms\n");
+    let reports = d.join("reports");
+    let out = run(&main, &change, &["--runs", "6", "--out", reports.to_str().expect("utf-8"), "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("parse: median: SLOWER (ms, lower is better): main 10 ±0 (n=6), change 12 ±0 (n=6), +20.0%"), "{text}");
+    assert!(text.contains("parse: min: NO REAL DIFFERENCE") && text.contains("lex: NO REAL DIFFERENCE"), "{text}");
+    assert!(text.contains("1-minute load before each run"), "{text}");
+    let files = |prefix: &str| (1..=6).map(|i| reports.join(format!("{prefix}-{i:02}.json"))).collect::<Vec<PathBuf>>();
+    let again = compare(&files("main"), &files("change"));
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(stdout(&again).contains("parse: median: SLOWER"));
+    assert!(fs::read_to_string(&files("main")[0]).expect("report").contains("1-minute load"));
+    // The same directory again would mix two comparisons.
+    let out = run(&main, &change, &["--out", reports.to_str().expect("utf-8"), "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("is not empty"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_takes_only_the_times_asked_for() {
+    let d = dir("only");
+    let main = side(&d, "main", "parse: 10 ms\nlex: 2 ms\n");
+    let out = run(&main, &main, &["--runs", "4", "--only", "lex", "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("lex: NO REAL DIFFERENCE") && !stdout(&out).contains("parse"), "{}", stdout(&out));
+    let out = run(&main, &main, &["--only", "format", "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("It prints:\nparse\nlex"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_times_the_command_itself_and_says_when_the_answers_differ() {
+    let d = dir("wall");
+    let main = side(&d, "main", "1 finding\n");
+    let change = side(&d, "change", "2 findings\n");
+    let out = run(&main, &change, &["--wall", "--runs", "4", "--", "cat", "{}/times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("wall time: ") && stdout(&out).contains("print different output"), "{}", stdout(&out));
+    // grep finds nothing and says so with 1.
+    let args = ["--wall", "--runs", "4", "--exit", "1", "--", "grep", "nothing", "{}/times.txt"];
+    let out = run(&main, &main, &args);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("print different output"), "{}", stdout(&out));
+}
+
+#[test]
+fn run_without_an_answer_exits_2() {
+    let d = dir("run_fails");
+    let main = side(&d, "main", "parse: 10 ms\n");
+    let other = side(&d, "other", "format: 10 ms\n");
+    let quiet = side(&d, "quiet", "all is well\n");
+    let nowhere = d.join("nowhere");
+    let cat = ["--runs", "4", "--", "cat", "times.txt"];
+    for (change, args, message) in [
+        (&main, &["--runs", "4", "--", "cat", "missing.txt"][..], "main failed (exit status: 1)"),
+        (&main, &["--", "no-such-program-here"][..], "can't run no-such-program-here"),
+        (&main, &["--runs", "3", "--", "cat", "times.txt"][..], "3 runs of each can't decide 1 metrics"),
+        (&quiet, &cat[..], "change prints no time on standard output"),
+        (&other, &cat[..], "print no time with the same name: \"format\", \"parse\""),
+        (&nowhere, &cat[..], "is not a directory"),
+    ] {
+        let out = run(&main, change, args);
+        assert_eq!(out.status.code(), Some(2), "{message}: {}", stderr(&out));
+        assert!(stderr(&out).contains(message), "{message}: {}", stderr(&out));
+        assert_eq!(out.stdout, b"", "{message}");
+    }
+}

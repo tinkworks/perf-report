@@ -51,6 +51,11 @@ A metric is **faster** or **slower** when all three hold:
 3. The shift is more than main's own spread, the median absolute deviation of main's runs: the difference is larger
    than the noise main shows by itself.
 
+**The range.** Beside the shift stands its 95% interval: the shifts that the same exact rank test would not refuse at 1
+in 20, which are the differences of the pairs from the k-th smallest to the k-th largest, with k counted from the exact
+distribution (14 of 64 for 8 runs each). It is for each metric alone, without Holm's correction, so with many metrics
+one can leave out 0 and still not be real. With ties it is wider than it need be. It takes 4 runs of each, or 3 and 5.
+
 Faster and slower mean better and worse for the direction the report gives (`better`: `lower` or `higher`). The
 direction is the rank test's, and the percentage printed is the shift as a share of main's median: the verdict, the
 test that decided it and the number beside it are about one effect.
@@ -65,6 +70,18 @@ isn't so here. Neither choice changes how often noise is called a change: that r
 20 for all metrics together, and a rule that names fewer can only lower it.
 
 Otherwise the metric is **no real difference**, unless the runs could not have decided, when it is **can't tell**.
+
+**With a limit** (`--within 5`; `run` has it unless told otherwise, `compare` only when asked), "no real difference" must
+be shown and not only left standing: both ends of the range must be at most 5% of main's median. If they aren't, a
+change of more than that may be hidden in the noise, and the answer is **can't tell**. "Faster" and "slower" are not
+touched, so the limit can't make noise a change.
+
+## Runs in turn
+
+`run` takes main and the change in turn, and which goes first alternates, so load and slow drift fall on both sides. The
+rank test doesn't use the pairs. Noise that a round shares, as when the machine is busy for one of them, then makes the
+range wider than a test of the pairs would, and never makes a false change likelier. A paired test could find more
+on a busy machine; it isn't built.
 
 ## Many metrics: Holm's correction
 
@@ -90,6 +107,10 @@ these runs could have been real, and the answer is **can't tell**. For example, 
 smallest p-value is 1 in 7 and no result of these runs could be real, though the median moved by 100%. It is "no real
 difference" only when the runs could have shown one and didn't. The tests check this against every small case, listing
 every deal: "can't tell" if and only if no deal of the same values has a p-value of 1 in 20 or less.
+
+**Uneven sides.** With 1 run of main and 20 of the change, "4 runs of each" would ask for nothing the change lacks. The
+report then names what each side misses: the fewest runs in all that could decide, and of those the most even, here 1
+more of main.
 
 **How many runs ties need.** The count in the table below is for values that are all different. For runs with ties,
 the report carries the ties over to more runs in proportion: each group of equal values keeps its share of the runs,
@@ -120,7 +141,7 @@ a 10% shift is found at 4 and at 8 runs. "No real difference" at 4 runs means no
 with the noise; it doesn't rule out a small one. The table is for values that are all different: a metric with many equal values can need more runs than it says.
 
 **Heavy tails.** With 8 runs a 10% shift on 3% noise is found at least 80 times in 100 in every kind of noise the
-README lists but Cauchy, whose tail is so long it has no mean: there it takes 12 runs. A rank test whose scores give
+README lists but Cauchy, whose tail is so long it has no mean: there it takes about 12 runs. A rank test whose scores give
 the most extreme ranks less weight finds more in such noise, and less in noise without long tails. It isn't used: the
 shift printed is what the rank-sum test tests, the counts of the best deal and of the runs that ties need are for rank
 sums, and the scores would be chosen for a tail the runs may not have. Neither choice changes how often noise is

@@ -2,8 +2,8 @@
 
 Compares a change's performance numbers with main's, and says which differences are real.
 
-**Status:** `compare` works on report files. Running the tests (`run`), counts and limits are not built; the plan is in
-[AGENTS.md](AGENTS.md).
+**Status:** `run` times two builds in turn and `compare` works on report files. Counts and limits are not built; the
+plan is in [AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -15,8 +15,56 @@ the numbers a project's tests write and say:
 - which changes rest on counts, such as allocations or frames drawn, which don't move with the machine as times do;
 - that it can't tell, when there are too few runs or the machines differ.
 
-It reports; it fails nothing unless a project sets a limit for a metric. It can't make a busy machine quiet: run the
-tests where nothing else runs.
+It reports; it fails nothing unless a project sets a limit for a metric. It can't make a busy machine quiet: it says
+when the noise hides the answer.
+
+## Run
+
+```bash
+perf-report run --main ../before --change . --only "lex and parse: median" -- cargo bench --bench parse
+perf-report run --wall --main ../before --change . -- {}/target/release/tool --some-option
+```
+
+The same command runs for two builds in turn (main, change, change, main, ...), so that what else the machine does
+meets both. It runs in each side's directory, such as two worktrees; with `{}` in it, it runs where you are, with the
+side in place of `{}`. No shell reads it. The first run of each side builds and fills caches, and doesn't count.
+
+- **What is measured:** the times the command prints on standard output, with no change to the benchmark: every number
+  with a unit from `ps` to `s`, named by the text before it. `lex: min 2.3 ms median 2.4 ms` is `lex: min` and
+  `lex: median`. Of Criterion's three numbers it takes the middle one, and it reads libtest's `ns/iter`. With `--wall`
+  it is how long the command itself took, and a line says when the two builds print different output.
+- **`--runs N`**: runs of each side, 8 if not given, 20 at most. Too few to decide is an error before they are taken.
+- **`--only TEXT`**: only times with this in their name. Fewer metrics need fewer runs.
+- **`--within PERCENT`**: 5 if not given. "No real difference" is only said when the runs show that it moved by no more
+  than this. When the noise could hide more, the answer is CAN'T TELL, with the range it could have moved in.
+- **`--out DIR`**: keeps a [report](docs/report.md) of each run, with the load average in its label, for `compare`.
+- **`--exit CODE`**: what the command exits with when all is well, for a tool that exits 1 when it finds something.
+
+To learn a machine's noise, give the same build as both sides. If cargo compiles again between the runs, the code
+changed and `run` stops.
+
+In a build scheduler, put the whole `perf-report run ...` in one grant, not the command inside it: with `--wall`,
+waiting for a grant would count as the command's time. Whatever stops the process group stops the benchmark too.
+
+### Against comparisons made by hand
+
+Three finished changes of other tinkworks tools, measured again with `run` on an Apple M3 Max (16 cpus, 128 GiB),
+macOS, on 2026-12-21, while other builds ran:
+
+| Change | By hand | `run` | Load |
+| --- | --- | --- | --- |
+| rok #11, lex and parse, median | 7.20 to 4.2 ms | FASTER, -42.0% [-43.4% to -41.3%] | 12.9 to 15.4 |
+| rok #82, the same on one thread | "as on main" | NO REAL DIFFERENCE, -1.69% [-1.94% to -1.38%] | 10.8 to 13.9 |
+| nagz #65, 1,859 files, 4 threads | 1.23 to 1.12 s | FASTER, -11.1% [-12.3% to -9.73%] | 12.8 to 13.4 |
+| nagz #65, 1,859 files, 1 thread | 4.17 to 3.69 s | FASTER, -11.9% [-13.3% to -10.2%] | 11.0 to 15.4 |
+| nagz #65, 11 files, 4 threads | 31 to 31 ms | FASTER, -6.82% [-9.87% to -2.75%] | 12.7 |
+| nagz #65, 11 files, 1 thread | 57 to 45 ms | FASTER, -12.2% [-13.6% to -11.0%] | 12.7 |
+
+rok: 8 runs of `cargo bench --bench parse` in a checkout of the commit before and one of the change. nagz: 10 runs with
+`--wall` of `{}/target/release/nagz DIR --threads N`.
+
+The same nagz build as both sides, on the 11 files with 4 threads and `--runs 20`, the same day at load 10.5: NO REAL
+DIFFERENCE, +1.20% [-1.28% to +3.99%], in 0.8 s for all 42 runs.
 
 ## Compare
 
@@ -27,19 +75,21 @@ perf-report compare --main main-1.json main-2.json ... --change change-1.json ch
 Each file is one run's [report](docs/report.md) ([schema](docs/report.schema.json)); give the runs of main and of the
 change, 20 of each at most. For each metric it prints the median and the spread (median absolute deviation) of each
 side, the typical difference of a run of the change from a run of main as a percentage of main's median (the median
-of every pair's difference), and a verdict:
+of every pair's difference), the range that difference is in with 95% confidence, and a verdict:
 
 - **FASTER** or **SLOWER**: moved in the better or the worse direction (the report says which is better), by a real
   amount that is also larger than main's own noise. The direction is the rank test's; if the medians moved the other
   way, as when two modes move apart, a line under it says so.
-- **NO REAL DIFFERENCE**: enough runs to have found a difference, and none was.
+- **NO REAL DIFFERENCE**: enough runs to have found a difference, and none was. The range says how large a one could
+  have been missed; with `--within 5`, one of over 5% makes it CAN'T TELL.
 - **CAN'T TELL**: too few runs to decide, however large the difference: no way of dealing these same values between
-  the two sides could have been real. It is not "no change", and the line says how many runs it takes at least. This
+  the two sides could have been real. It is not "no change", and the line says how many runs it takes at least, or how
+  many more each side needs when one has more than the other. This
   depends on how many metrics are compared, and on ties: runs with many equal values can need more, and when no
   number up to 20 of each could decide, the line says more runs won't help.
 - **NOT COMPARED**: the metric is in the reports of one side only.
 
-The medians and spreads are printed with all their significant digits. A file named twice is refused, as one run would
+The medians and spreads are printed to 12 significant digits. A file named twice is refused, as one run would
 count as two.
 
 The rule, the options it was chosen from, and how many runs each needs are in [docs/statistics.md](docs/statistics.md).
@@ -47,13 +97,15 @@ The answer doesn't depend on the order of the files, the machine or a random see
 
 ### How often it is wrong
 
-The tests draw runs from six kinds of noise of 3% around a value of 100, from a fixed seed: a normal, a skewed one
-(a normal squared), a two-peaked one, a normal with one run in ten far out, and two with heavy tails both ways, as
-background load gives: Student's t with 3 degrees of freedom, and Cauchy (t with 1), whose tail is so long it has no
-mean. Heavy-tailed runs stop at 30 times the noise, a run 90% off. The false rate is how often a metric is
-called faster or slower when both sides are the same. It is at most 1 in 20 by construction (an exact test, corrected
-for the metrics compared); the tests check it to within three standard errors of the measurement. The found rate is
-how often a real 10% slowdown is called slower.
+The tests draw runs from six kinds of noise around a value of 100, from a fixed seed: a normal, a skewed one (a normal
+squared), a two-peaked one, a normal with one run in ten far out, and two with heavy tails both ways: Student's t with
+3 degrees of freedom, and Cauchy (t with 1), whose tail is so long it has no mean. Each is scaled by 3; that is a
+standard deviation of 3% for the normal only, and the others are wider. Background load only slows runs, so the skewed
+one and the one with outliers are nearest to it. Heavy-tailed runs stop at 30 times the noise, a run 90% off. The
+false rate is how often a metric is called faster or slower when both sides are the same. It is at most 1 in 20 by
+construction (an exact test, corrected for the metrics compared); a test counts it over every deal of 8 to 12 runs,
+and the measured rates must be within three standard errors of the test's own. The found rate is how often a real 10%
+slowdown is called slower.
 
 | Noise | No change called real, 8 runs each | A 10% shift found, 8 runs each |
 | --- | --- | --- |
@@ -64,9 +116,9 @@ how often a real 10% slowdown is called slower.
 | Heavy tails (t, 3) | 211 of 4000 (5.3%) | 3826 of 4000 (95.7%) |
 | Cauchy | 207 of 4000 (5.2%) | 2506 of 4000 (62.7%) |
 
-Cauchy noise is the one a 10% shift is found less than 80 times in 100 with 8 runs; 12 runs each find it 3232 times in
-4000 (80.8%), 11 runs 3125 (78.1%), with no change called real in 179 and 194. The false rates over 5% are within the
-error of measuring them (three standard errors is about 1%): the test is exact, and no kind of noise moves its rate.
+Cauchy noise is the one a 10% shift is found less than 80 times in 100 with 8 runs; 12 runs each find it about that
+often, 3232 times in 4000 (80.8%), with no change called real in 179. The false rates over 5% are within the error of
+measuring them (three standard errors is about 1%): the test is exact, and no kind of noise moves its rate.
 At 4 runs each, the fewest that can decide one metric, with normal noise: 107 of 4000 (2.7%) and 3495 of 4000 (87.4%).
 Ten metrics at once, 6 runs each, no change: some metric called real in 50 of 1000 (normal), 27 (skewed), 49
 (two-peaked), 52 (outliers), 42 (heavy tails) and 33 (Cauchy) cases, so 5% at most up to the measurement. Two modes
@@ -80,9 +132,8 @@ Measured on an Apple M3 Max (16 cpus), macOS 26.6, on 2026-12-21 (heavy tails an
 cargo test --release rates -- --nocapture 2>&1 | grep '^rates'
 ```
 
-The numbers come from a fixed seed and whole-number counting, so they are the same on any machine. The tests assert at
-most 1 in 20 wrong for every kind, and at least 80% found at 8 runs for all but Cauchy, which they assert finds 80% at
-12 runs and not at 11.
+The numbers come from a fixed seed and whole-number counting, so they are the same on any machine. Without `--release`
+the tests draw 1000 times and not 4000, to keep CI short. They assert at least 80% found at 8 runs for all but Cauchy.
 
 Checking 256 metrics of 20 runs each took 0.22 s on a 4-cpu Intel Xeon @ 2.20GHz, Linux 6.1, on 2026-12-20 (release
 build).
@@ -97,8 +148,8 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | `compare` compared. Read the verdicts: "can't tell" and "not compared" are still 0 |
-| 2 | No answer: a report is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), too large, or there are too many or none of them; one file is named twice; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; or the command line is wrong |
+| 0 | `compare` or `run` compared. Read the verdicts: "can't tell" and "not compared" are still 0 |
+| 2 | No answer: a report is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), too large, or there are too many or none of them; one file is named twice; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; a run of `run` failed, printed no time or other names than the first, or was compiled again; its runs are too few to decide; or the command line is wrong |
 | 3 | The runs are from different kinds of machine (`os`, `arch`, `cpu`, `cpus`, `memory_gib` make a kind) |
 
 ## License

@@ -56,9 +56,10 @@ pub(crate) struct Samples<'a> {
 /// What it would take to tell, when the answer is "can't tell".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum More {
-    /// At least this many runs of each side. `tied` if the count allows for the ties of these values,
-    /// which can need more than values that are all different.
-    Runs { each: usize, tied: bool },
+    /// This many runs of main and of the change, neither fewer than there are: the fewest in all, and of
+    /// those the most even. `tied` if the count allows for the ties of these values, which can need more
+    /// than values that are all different.
+    Runs { main: usize, change: usize, tied: bool },
     /// More than [`MAX_RUNS`] of each, for values that are all different.
     BeyondMax,
     /// Values this tied can't decide at any number of runs up to [`MAX_RUNS`] of each: `same` of the
@@ -72,14 +73,40 @@ pub(crate) struct Decision {
     pub(crate) main: Summary,
     pub(crate) change: Summary,
     /// The typical difference of a run of the change from a run of main: the median of the
-    /// differences of every pair (the Hodges-Lehmann shift). Positive is up. For printing: the
-    /// decision uses the same shift worked out exactly.
-    pub(crate) shift: f64,
+    /// differences of every pair (the Hodges-Lehmann shift).
+    pub(crate) shift: Share,
+    /// The difference of the medians.
+    pub(crate) medians: Share,
+    /// The 95% interval of the shift, for this metric alone. `None` with too few runs for one.
+    pub(crate) interval: Option<(Share, Share)>,
     /// The medians moved the other way from the verdict: the runs fall in groups that moved
     /// differently, such as a cache hit that got slower and a miss that got faster.
     pub(crate) other_way: bool,
     /// For "can't tell", what it would take to tell.
     pub(crate) more: Option<More>,
+}
+
+/// A difference as a share of main's median, kept as two whole numbers in one unit, so that values near
+/// the largest `f64` have a share too. Positive is up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Share {
+    by: i128,
+    of: i128,
+}
+
+impl Share {
+    /// For printing. `None` if main's median is 0.
+    pub(crate) fn percent(self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "rounded to be printed")]
+        let (by, of) = (self.by as f64, self.of.abs() as f64);
+        (self.of != 0).then(|| by / of * 100.0)
+    }
+
+    /// Whether the difference is at most `percent` of main's median, either way.
+    pub(crate) fn within(self, percent: u8) -> bool {
+        // The values fit in MAX_SPAN_BITS and a few bits, which leaves room for a percentage.
+        self.by.abs() * 100 <= i128::from(percent) * self.of.abs()
+    }
 }
 
 /// A p-value as a fraction: `extreme` of `total` equally likely assignments are at least as extreme.
@@ -187,8 +214,29 @@ fn can_decide(n: usize, m: usize, metrics: usize) -> bool {
 
 /// The fewest runs of each side that can decide when `metrics` are compared at once, or `None` if
 /// that is more than [`MAX_RUNS`]. It is for values that are all different: ties can need more.
-fn runs_needed(metrics: usize) -> Option<usize> {
+pub(crate) fn runs_needed(metrics: usize) -> Option<usize> {
     (1..=MAX_RUNS).find(|&runs| can_decide(runs, runs, metrics))
+}
+
+/// The fewest runs, `(main, change)`, that `decides` says are enough, neither side with fewer than it
+/// has: the fewest in all, and of those the most even. `None` if [`MAX_RUNS`] of each are not enough.
+/// Sides that are even stay so.
+fn fewest_runs(main: usize, change: usize, decides: impl Fn(usize, usize) -> bool) -> Option<(usize, usize)> {
+    if main == change {
+        return (main..=MAX_RUNS).find(|&each| decides(each, each)).map(|each| (each, each));
+    }
+    let mut counts: Vec<(usize, usize)> = (main..=MAX_RUNS).flat_map(|m| (change..=MAX_RUNS).map(move |c| (m, c))).collect();
+    counts.sort_by_key(|&(m, c)| (m + c, m.abs_diff(c)));
+    counts.into_iter().find(|&(m, c)| decides(m, c))
+}
+
+/// [`fewest_runs`] for values that are all different.
+fn more_untied(main: usize, change: usize, metrics: usize) -> More {
+    fewest_runs(main, change, |m, c| can_decide(m, c, metrics)).map_or(More::BeyondMax, |(main, change)| More::Runs {
+        main,
+        change,
+        tied: false,
+    })
 }
 
 /// The smallest p-value any deal of values with these ties into `n` and the rest could have, as
@@ -243,28 +291,28 @@ fn more_for_ties(main: &[f64], change: &[f64], metrics: usize) -> More {
     let mut pooled: Vec<f64> = main.iter().chain(change).copied().collect();
     pooled.sort_by(f64::total_cmp);
     let groups: Vec<usize> = pooled.chunk_by(|a, b| a.total_cmp(b).is_eq()).map(<[f64]>::len).collect();
-    let Some(untied) = runs_needed(metrics) else { return More::BeyondMax };
-    if groups.iter().all(|&g| g == 1) {
-        return More::Runs { each: untied, tied: false };
+    let untied = more_untied(main.len(), change.len(), metrics);
+    if untied == More::BeyondMax || groups.iter().all(|&g| g == 1) {
+        return untied;
     }
     let total = pooled.len();
-    let decides = |each: usize| {
-        // Largest remainder: the groups' shares of 2 * each runs, rounded to add up.
-        let quotas: Vec<usize> = groups.iter().map(|&g| g * 2 * each).collect();
+    let decides = |main: usize, change: usize| {
+        // Largest remainder: the groups' shares of all the runs, rounded to add up.
+        let runs = main + change;
+        let quotas: Vec<usize> = groups.iter().map(|&g| g * runs).collect();
         let mut sizes: Vec<usize> = quotas.iter().map(|q| q / total).collect();
         let mut by_remainder: Vec<usize> = (0..groups.len()).collect();
         by_remainder.sort_by_key(|&i| (std::cmp::Reverse(quotas[i] % total), i));
-        let short = 2 * each - sizes.iter().sum::<usize>();
+        let short = runs - sizes.iter().sum::<usize>();
         for &i in &by_remainder[..short] {
             sizes[i] += 1;
         }
         let scaled: Vec<usize> =
             groups.iter().zip(&sizes).flat_map(|(&g, &s)| if g == 1 { vec![1; s] } else { vec![s] }).filter(|&s| s > 0).collect();
-        best_of_ties(&scaled, each).within_alpha_over(metrics)
+        best_of_ties(&scaled, change).within_alpha_over(metrics)
     };
-    let fewest = main.len().min(change.len()) + 1;
-    match (fewest..=MAX_RUNS).find(|&each| decides(each)) {
-        Some(each) => More::Runs { each, tied: true },
+    match fewest_runs(main.len(), change.len(), decides) {
+        Some((main, change)) => More::Runs { main, change, tied: true },
         None => More::TooTied { same: groups.iter().copied().max().unwrap_or(0), of: total },
     }
 }
@@ -293,9 +341,11 @@ fn summarize(values: &[f64]) -> Summary {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let median = median_of_sorted(&sorted);
-    let mut deviations: Vec<f64> = sorted.iter().map(|v| (v - median).abs()).collect();
+    // Near the largest `f64` a difference of two values may not fit: a quarter of it does.
+    let scale = if sorted.iter().any(|v| v.abs() > f64::MAX / 4.0) { 0.25 } else { 1.0 };
+    let mut deviations: Vec<f64> = sorted.iter().map(|v| (v * scale - median * scale).abs()).collect();
     deviations.sort_by(f64::total_cmp);
-    Summary { median, spread: median_of_sorted(&deviations) }
+    Summary { median, spread: median_of_sorted(&deviations) / scale }
 }
 
 /// A finite `f64` as `mantissa * 2^exponent`, the mantissa odd (or zero) and signed.
@@ -339,19 +389,53 @@ fn exact_median(values: &[i128]) -> i128 {
     if sorted.len() % 2 == 1 { sorted[mid] } else { i128::midpoint(sorted[mid - 1], sorted[mid]) }
 }
 
-/// The median of the differences of every run of the change from every run of main: the
-/// Hodges-Lehmann shift, the estimate that goes with the rank test. Exact: the values are multiples
-/// of 4, so the midpoint of two differences is whole.
-fn exact_shift(main: &[i128], change: &[i128]) -> i128 {
-    let differences: Vec<i128> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
-    exact_median(&differences)
+/// The differences of every run of the change from every run of main, sorted. Exact: the values are
+/// multiples of 4, so the midpoint of two differences is whole.
+fn exact_differences(main: &[i128], change: &[i128]) -> Vec<i128> {
+    let mut differences: Vec<i128> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
+    differences.sort_unstable();
+    differences
 }
 
-/// The same shift in `f64`, for printing only.
-fn shift_for_printing(main: &[f64], change: &[f64]) -> f64 {
-    let mut differences: Vec<f64> = change.iter().flat_map(|c| main.iter().map(move |m| c - m)).collect();
-    differences.sort_by(f64::total_cmp);
-    median_of_sorted(&differences)
+/// The median of the differences: the Hodges-Lehmann shift, the estimate that goes with the rank test.
+fn exact_shift(main: &[i128], change: &[i128]) -> i128 {
+    exact_median(&exact_differences(main, change))
+}
+
+/// How many of the ways to deal all-different values into `n` and `m` have each number of pairs out of order
+/// (the null distribution of the Mann-Whitney U): `[u]` for `u` pairs.
+fn deals_by_pairs(n: usize, m: usize) -> Vec<u128> {
+    let pairs = n * m;
+    // ways[k][u]: the ways to deal k of the values so far to the side of n, with u pairs.
+    let mut ways = vec![vec![0_u128; pairs + 1]; n + 1];
+    ways[0][0] = 1;
+    for i in 1..=n + m {
+        for k in (1..=n.min(i)).rev() {
+            // The i-th value, as the k-th of its side, has this many of the other side below it.
+            let below = i - k;
+            if below <= m {
+                for u in below..=pairs {
+                    ways[k][u] += ways[k - 1][u - below];
+                }
+            }
+        }
+    }
+    ways.pop().expect("n + 1 rows")
+}
+
+/// Which of the sorted differences of `n` runs from `m` bound the shift with 95% confidence: this many
+/// from each end, counted from 1. Between them are the shifts that the exact rank test wouldn't refuse at 1
+/// in 20, for values that are all different; with ties the interval covers the shift more often than it says.
+/// `None` when so few runs bound nothing.
+fn interval_rank(n: usize, m: usize) -> Option<usize> {
+    let total = choices(n, m);
+    let mut tail = 0;
+    // One in 40 on each side.
+    let rank = deals_by_pairs(n, m).into_iter().take_while(|&ways| {
+        tail += ways;
+        tail * 2 * ALPHA_ONE_IN <= total
+    });
+    Some(rank.count()).filter(|&rank| rank > 0)
 }
 
 /// Whether the shift of [`exact_shift`] is a difference worth naming and larger than main's own
@@ -377,8 +461,8 @@ pub(crate) fn decide(samples: &[Samples]) -> Result<Vec<Decision>, usize> {
     let mut decisions = Vec::new();
     for (i, ((s, test), real)) in samples.iter().zip(&tests).zip(real).enumerate() {
         let (main, change) = exact(s.main, s.change).ok_or(i)?;
-        // The direction is the rank test's. The shift can't lean the other way from the rank sum (more
-        // than half the pairs lean the way the shift does), and if it ever did, nothing is named.
+        // The direction is the rank test's. The shift can't lean the other way from the rank sum (at least
+        // half the pairs lean the way the shift does), and if it ever did, nothing is named.
         let up = if real { moved(&main, &change).filter(|&up| Some(up) == test.up) } else { None };
         let all_equal = s.main.iter().chain(s.change).all(|v| v.total_cmp(&s.main[0]).is_eq());
         let could_decide = if all_equal {
@@ -394,20 +478,27 @@ pub(crate) fn decide(samples: &[Samples]) -> Result<Vec<Decision>, usize> {
             None if real || could_decide => Verdict::NoRealDifference,
             None => Verdict::CantTell,
         };
-        let median_shift = exact_median(&change) - exact_median(&main);
+        let main_median = exact_median(&main);
+        let median_shift = exact_median(&change) - main_median;
         let other_way = up.is_some_and(|up| median_shift != 0 && (median_shift > 0) != up);
         let more = (verdict == Verdict::CantTell).then(|| {
             if all_equal {
-                runs_needed(samples.len()).map_or(More::BeyondMax, |each| More::Runs { each, tied: false })
+                more_untied(s.main.len(), s.change.len(), samples.len())
             } else {
                 more_for_ties(s.main, s.change, samples.len())
             }
         });
+        let differences = exact_differences(&main, &change);
+        let share = |by: i128| Share { by, of: main_median };
+        let interval = interval_rank(main.len(), change.len())
+            .map(|rank| (share(differences[rank - 1]), share(differences[differences.len() - rank])));
         decisions.push(Decision {
             verdict,
             main: summarize(s.main),
             change: summarize(s.change),
-            shift: shift_for_printing(s.main, s.change),
+            shift: share(exact_median(&differences)),
+            medians: share(median_shift),
+            interval,
             other_way,
             more,
         });
@@ -573,7 +664,7 @@ mod tests {
         let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
         assert_eq!(d.verdict, Verdict::Faster);
         // The median of the 400 differences is 90 - 100: the change is 10 lower than main's median of 100.
-        assert_eq!(d.shift.to_bits(), (-10.0_f64).to_bits());
+        assert_eq!(d.shift.percent().map(f64::to_bits), Some((-10.0_f64).to_bits()));
         assert!(d.other_way, "the medians went up by 3");
         // Higher is better: the same runs are slower, never faster.
         let higher = decide(&[Samples { main: &main, change: &change, better: Better::Higher }]).expect("exact")[0];
@@ -597,13 +688,80 @@ mod tests {
     fn ties_that_more_runs_can_break_name_a_count_not_yet_reached() {
         // Three of eight runs at 200: at 5 of each, four of the ten are 200 and the change can hold
         // them all with one 100, as docs/statistics.md says.
-        assert_eq!(more_for_ties(&[100.0; 4], &[100.0, 200.0, 200.0, 200.0], 1), More::Runs { each: 5, tied: true });
+        assert_eq!(more_for_ties(&[100.0; 4], &[100.0, 200.0, 200.0, 200.0], 1), More::Runs { main: 5, change: 5, tied: true });
         // Without ties it is the count for values that are all different.
-        assert_eq!(more_for_ties(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], 1), More::Runs { each: 4, tied: false });
+        assert_eq!(more_for_ties(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], 1), More::Runs { main: 4, change: 4, tied: false });
         assert_eq!(more_for_ties(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], usize::MAX / 1_000), More::BeyondMax);
         // Every value equal is a rule of its own: enough runs of each, not "too tied".
         let d = decide(&[Samples { main: &[7.0; 3], change: &[7.0; 3], better: Better::Lower }]).expect("exact")[0];
-        assert_eq!(d.more, Some(More::Runs { each: 4, tied: false }));
+        assert_eq!(d.more, Some(More::Runs { main: 4, change: 4, tied: false }));
+    }
+
+    /// Issue #17: 1 run against 20 was told "at least 4 runs of each". One more of the one is enough.
+    #[test]
+    fn issue_17_uneven_runs_name_what_each_side_needs() {
+        let twenty: Vec<f64> = (0..20).map(|i| 100.0 + f64::from(i)).collect();
+        assert_eq!(more_for_ties(&[1.0], &twenty, 1), More::Runs { main: 2, change: 20, tied: false });
+        assert_eq!(more_for_ties(&twenty, &[1.0], 1), More::Runs { main: 20, change: 2, tied: false });
+        assert_eq!(more_for_ties(&[1.0], &[2.0, 3.0, 4.0], 1), More::Runs { main: 4, change: 4, tied: false });
+        // All equal, and tied.
+        let d = decide(&[Samples { main: &[7.0], change: &[7.0; 20], better: Better::Lower }]).expect("exact")[0];
+        assert_eq!(d.more, Some(More::Runs { main: 2, change: 20, tied: false }));
+        let More::Runs { main, change, tied: true } = more_for_ties(&[100.0; 2], &[100.0, 200.0, 200.0, 200.0, 200.0], 1) else {
+            panic!("a count for ties");
+        };
+        assert!(main >= 2 && change >= 5 && main + change > 7, "{main} {change}");
+        // What is named is enough, and no smaller count in all is.
+        for (n, m) in [(1, 20), (1, 3), (2, 7), (3, 4), (5, 2)] {
+            for metrics in [1, 3, 40] {
+                let More::Runs { main, change, .. } = more_untied(n, m, metrics) else { panic!("a count") };
+                assert!(can_decide(main, change, metrics) && main >= n && change >= m);
+                let fewer = (n..=MAX_RUNS).flat_map(|a| (m..=MAX_RUNS).map(move |b| (a, b))).filter(|(a, b)| a + b < main + change);
+                assert!(fewer.into_iter().all(|(a, b)| !can_decide(a, b, metrics)), "{n} {m} {metrics}");
+            }
+        }
+    }
+
+    /// Issue #17: values near the largest `f64` printed `inf%`.
+    #[test]
+    fn issue_17_values_near_the_largest_have_a_share_and_a_spread() {
+        let (main, change) = ([-1.6e308, -1.5e308, -1.6e308, -1.5e308, -1.6e308], [1.6e308; 5]);
+        let d = decide(&[Samples { main: &main, change: &change, better: Better::Higher }]).expect("exact")[0];
+        assert_eq!(d.shift.percent().map(f64::round), Some(200.0));
+        assert_eq!(d.medians.percent().map(f64::round), Some(200.0));
+        let s = summarize(&[-1.7e308, -1.7e308, 1.7e308, 1.7e308, 1.0e308]);
+        assert!(s.spread.is_finite() && s.median.is_finite(), "{s:?}");
+    }
+
+    /// The interval's ranks, against the published table of the two-sided 5% critical values of U: the rank
+    /// is one more than the critical value.
+    #[test]
+    fn the_interval_has_the_ranks_of_the_published_table() {
+        assert_eq!(interval_rank(3, 3), None);
+        for ((n, m), critical) in [((4, 4), 0), ((5, 5), 2), ((6, 6), 5), ((8, 8), 13), ((10, 10), 23), ((20, 20), 127), ((5, 8), 6)] {
+            assert_eq!(interval_rank(n, m), Some(critical + 1), "{n} {m}");
+            assert_eq!(interval_rank(m, n), Some(critical + 1), "{m} {n}");
+        }
+    }
+
+    /// The interval leaves out 0 exactly when the rank test, for one metric without ties, is real.
+    #[test]
+    fn the_interval_and_the_rank_test_agree() {
+        let mut rng = Rng(6);
+        for _ in 0..500 {
+            let (main, change) = (sample(&mut rng, Noise::Normal, 1.0, 6), sample(&mut rng, Noise::Normal, 1.04, 7));
+            let d = decide(&[Samples { main: &main, change: &change, better: Better::Lower }]).expect("exact")[0];
+            let (low, high) = d.interval.expect("enough runs");
+            assert_eq!(low.by > 0 || high.by < 0, rank_test(&main, &change).p.within_alpha_over(1), "{main:?} {change:?}");
+            assert!(low.by <= d.shift.by && d.shift.by <= high.by);
+        }
+    }
+
+    #[test]
+    fn a_share_is_within_a_percentage_exactly() {
+        assert!(Share { by: -5, of: 100 }.within(5) && !Share { by: 6, of: 100 }.within(5));
+        assert!(Share { by: 0, of: 0 }.within(5) && !Share { by: 1, of: 0 }.within(5));
+        assert_eq!(Share { by: 1, of: 0 }.percent(), None);
     }
 
     #[test]
@@ -794,7 +952,8 @@ mod tests {
         TwoPeaked,
         /// Normal, and one run in ten takes ten times the noise longer.
         Outliers,
-        /// Heavy tails both ways, as background load: Student's t with 3 degrees of freedom.
+        /// Heavy tails both ways: Student's t with 3 degrees of freedom. (Background load only slows runs;
+        /// `Skewed` and `Outliers` are nearer to that.)
         HeavyTails,
         /// Tails as heavy as they come: Cauchy, Student's t with 1 degree of freedom, which has no mean.
         Cauchy,
@@ -805,7 +964,8 @@ mod tests {
     /// A run of heavy-tailed noise is at most this many times the noise from 100 (a time 90% off),
     /// so every value is positive.
     const TAIL: f64 = 30.0;
-    /// Noise is 3% of the value of 100.
+    /// The noise's scale, 3% of the value of 100: what a draw is multiplied by. It is the standard deviation
+    /// of the normal kind only; the others are wider, and Cauchy has none.
     const NOISE: f64 = 3.0;
 
     fn draw(rng: &mut Rng, noise: Noise, scale: f64) -> f64 {
@@ -835,7 +995,8 @@ mod tests {
         (0..runs).map(|_| draw(rng, noise, scale)).collect()
     }
 
-    const TRIALS: usize = 4000;
+    /// The numbers in the README are from `--release`. A debug build, as CI's, would take 4 times as long.
+    const TRIALS: usize = if cfg!(debug_assertions) { 1000 } else { 4000 };
     const RUNS: usize = 8;
     const SHIFT: f64 = 1.10;
 
@@ -843,6 +1004,14 @@ mod tests {
     /// of measuring it: the rate is guaranteed by the test, the margin is for the measurement.
     fn at_most_one_in(count: usize, trials: usize, one_in: usize) -> bool {
         count <= trials / one_in + 3 * (trials * (one_in - 1) / (one_in * one_in)).isqrt()
+    }
+
+    /// The same against the rank test's own level with `runs` of each and one metric, which is under 1 in 20:
+    /// the share of all deals of all-different values that it calls real.
+    fn at_most_the_tests_level(count: usize, trials: usize, runs: usize) -> bool {
+        let real = 2 * deals_by_pairs(runs, runs)[..interval_rank(runs, runs).expect("enough runs")].iter().sum::<u128>();
+        let expected = (trials as u128 * real).div_ceil(choices(runs, runs));
+        count as u128 <= expected + 3 * expected.isqrt()
     }
 
     /// Whether `count` of `trials` is a rate of at least `percent`.
@@ -862,6 +1031,33 @@ mod tests {
             .count()
     }
 
+    /// The stated rate without measuring: of all the ways to deal the same runs to two sides, at most 1 in 20 is
+    /// called real, counted one by one. If nothing changed, every one of them is as likely.
+    #[test]
+    fn at_most_one_deal_in_twenty_is_called_real() {
+        let mut rng = Rng(7);
+        for noise in NOISES.into_iter().chain([Noise::Cauchy]) {
+            for each in 4..=6 {
+                let mut pool = sample(&mut rng, noise, 1.0, 2 * each);
+                for ties in [false, true] {
+                    if ties {
+                        for v in &mut pool {
+                            *v = (*v / 4.0).round() * 4.0;
+                        }
+                    }
+                    let (mut deals, mut real) = (0_usize, 0_usize);
+                    for mask in (0_u32..1 << (2 * each)).filter(|mask| mask.count_ones() as usize == each) {
+                        let side = |bit| (0..2 * each).filter(|i| mask >> i & 1 == bit).map(|i| pool[i]).collect::<Vec<f64>>();
+                        deals += 1;
+                        real += usize::from(matches!(one(&side(0), &side(1)), Verdict::Faster | Verdict::Slower));
+                    }
+                    assert_eq!(deals as u128, choices(each, each));
+                    assert!(real * 20 <= deals, "{noise:?} {each} {ties}: {real} of {deals}");
+                }
+            }
+        }
+    }
+
     /// Measures both rates and prints them: `cargo test --release rates -- --nocapture`.
     #[test]
     fn rates_of_calling_a_change_real() {
@@ -869,24 +1065,22 @@ mod tests {
             let false_calls = changed(noise, 1.0, RUNS, 1);
             let found = changed(noise, SHIFT, RUNS, 2);
             eprintln!("rates {noise:?}: no change called real {false_calls}/{TRIALS}, a 10% shift found {found}/{TRIALS}");
-            // The stated rate is 1 in 20 at most.
-            assert!(at_most_one_in(false_calls, TRIALS, 20), "{noise:?} {false_calls}");
+            assert!(at_most_the_tests_level(false_calls, TRIALS, RUNS), "{noise:?} {false_calls}");
             // A 10% shift on noise of 3%, 8 runs each, is found at least 80 times in 100.
             assert!(at_least_percent(found, TRIALS, 80), "{noise:?} {found}");
         }
     }
 
-    /// Cauchy noise is found less often at 8 runs; the test says how often, and at how many runs
-    /// it is found 80 times in 100. Noise is still called a change at most 1 in 20.
+    /// Cauchy noise is found less often at 8 runs, and about 80 times in 100 at 12. The bounds leave room
+    /// for the draws: 5 points are over 3 standard errors.
     #[test]
     fn rates_with_cauchy_noise() {
-        for runs in [RUNS, 11, 12] {
+        for (runs, at_least, under) in [(RUNS, 55, 70), (12, 75, 87)] {
             let false_calls = changed(Noise::Cauchy, 1.0, runs, 1);
             let found = changed(Noise::Cauchy, SHIFT, runs, 2);
             eprintln!("rates Cauchy, {runs} runs: no change called real {false_calls}/{TRIALS}, a 10% shift found {found}/{TRIALS}");
-            assert!(at_most_one_in(false_calls, TRIALS, 20), "{runs} {false_calls}");
-            // 12 runs each are the fewest that find it 80 times in 100.
-            assert_eq!(at_least_percent(found, TRIALS, 80), runs >= 12, "{runs} {found}");
+            assert!(at_most_the_tests_level(false_calls, TRIALS, runs), "{runs} {false_calls}");
+            assert!(at_least_percent(found, TRIALS, at_least) && !at_least_percent(found, TRIALS, under), "{runs} {found}");
         }
     }
 
@@ -902,7 +1096,7 @@ mod tests {
             found += usize::from(matches!(one(&a, &c), Verdict::Slower));
         }
         eprintln!("rates at {runs} runs, normal: no change called real {false_calls}/{TRIALS}, 10% shift found {found}/{TRIALS}");
-        assert!(at_most_one_in(false_calls, TRIALS, 20));
+        assert!(at_most_the_tests_level(false_calls, TRIALS, runs), "{false_calls}");
         assert!(at_least_percent(found, TRIALS, 80));
     }
 

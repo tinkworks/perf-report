@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::report::{Better, Machine, Report};
-use crate::stats::{self, Decision, MAX_RUNS, More, Samples, Verdict};
+use crate::stats::{self, Decision, MAX_RUNS, More, Samples, Share, Verdict};
 
 /// Why there is no comparison, and the exit code that says so.
 #[derive(Debug, PartialEq, Eq)]
@@ -133,8 +133,15 @@ fn collect(main: &Side, change: &Side) -> Result<BTreeMap<String, Series>, Failu
     Ok(series)
 }
 
-/// Compares the runs and returns the report to print.
-pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failure> {
+/// The report to print, and how many metrics the noise hid (`within` of [`compare`]).
+pub(crate) struct Answer {
+    pub(crate) text: String,
+    pub(crate) hidden: usize,
+}
+
+/// Compares the runs. With `within`, a metric is only "no real difference" when
+/// its interval shows that it moved by at most that percentage; when the noise could hide more, it is "can't tell".
+pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> Result<Answer, Failure> {
     check_count("main", main.len())?;
     check_count("the change", change.len())?;
     let main = Side { name: "main", runs: main };
@@ -158,7 +165,9 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
         out,
         "the percentage is the typical difference of a run of the change from a run of main (the median of every pair), as a share of main's median"
     );
+    let _ = writeln!(out, "in brackets, the range that difference is in with 95% confidence, for each metric alone");
     let mut counts = [0_usize; 5];
+    let mut hidden_metrics = 0;
     for (name, s) in &series {
         let (Some(i), n_main, n_change) = (both.iter().position(|(n, _)| n == &name), s.main.len(), s.change.len()) else {
             let (only, n) = if s.main.is_empty() { ("the change", s.change.len()) } else { ("main", s.main.len()) };
@@ -166,11 +175,20 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
             let _ = writeln!(out, "{name}: NOT COMPARED, only in the reports of {only} ({n} runs)");
             continue;
         };
-        let Decision { verdict, main: m, change: c, shift, other_way, more } = decisions[i];
+        let Decision { verdict, main: m, change: c, shift, medians, interval, other_way, more } = decisions[i];
+        let hidden = within.filter(|&limit| {
+            let bounded = interval.is_some_and(|(low, high)| low.within(limit) && high.within(limit));
+            verdict == Verdict::NoRealDifference && !bounded
+        });
+        let verdict = if hidden.is_some() { Verdict::CantTell } else { verdict };
         counts[verdict as usize] += 1;
         let unit = &s.unit;
-        let percent_of_main = |by: f64| significant(by / m.median.abs() * 100.0, true);
-        let percent = if m.median == 0.0 { String::new() } else { format!(", {}%", percent_of_main(shift)) };
+        let percent_of_main = |by: Share| by.percent().map(|percent| format!("{}%", significant(percent, true)));
+        let range = interval.and_then(|(low, high)| Some(format!("{} to {}", percent_of_main(low)?, percent_of_main(high)?)));
+        let mut percent = percent_of_main(shift).map_or_default(|p| format!(", {p}"));
+        if let Some(range) = &range {
+            let _ = write!(percent, " [{range}]");
+        }
         let _ = writeln!(
             out,
             "{name}: {} ({unit}, {} is better): main {} ±{} (n={n_main}), change {} ±{} (n={n_change}){percent}",
@@ -182,41 +200,23 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
             number(c.spread),
         );
         if other_way {
-            let by = if m.median == 0.0 { number(c.median - m.median) } else { format!("{}%", percent_of_main(c.median - m.median)) };
+            let by = percent_of_main(medians).unwrap_or_else(|| number(c.median - m.median));
             let _ = writeln!(
                 out,
-                "    the medians moved the other way ({by}): the runs fall in groups that moved differently, and most \
-                 pairs of a run of the change and a run of main differ the way the verdict says"
+                "    the medians moved the other way ({by}): the runs fall in groups that moved differently, and at \
+                 least half of the pairs of a run of the change and a run of main differ the way the verdict says"
             );
         }
-        let metrics = both.len();
-        match more {
-            None => {}
-            Some(More::Runs { each, tied: false }) => {
-                let _ = writeln!(
-                    out,
-                    "    too few runs to tell whether it changed: comparing {metrics} metrics, it takes at least {each} runs of each"
-                );
-            }
-            Some(More::Runs { each, tied: true }) => {
-                let _ = writeln!(
-                    out,
-                    "    too few runs to tell whether it changed: comparing {metrics} metrics, with ties like these it takes about {each} runs of each"
-                );
-            }
-            Some(More::BeyondMax) => {
-                let _ = writeln!(
-                    out,
-                    "    too few runs to tell whether it changed: comparing {metrics} metrics, it takes more than {MAX_RUNS} runs of each"
-                );
-            }
-            Some(More::TooTied { same, of }) => {
-                let _ = writeln!(
-                    out,
-                    "    more runs won't help: {same} of the {of} runs have the same value, and values this tied can't show a difference \
-                     at any number of runs up to {MAX_RUNS} of each (comparing {metrics} metrics)"
-                );
-            }
+        if let Some(limit) = hidden {
+            hidden_metrics += 1;
+            let could = range.map_or_else(|| "by any amount".to_string(), |range| format!("anywhere from {range}"));
+            let _ = writeln!(
+                out,
+                "    the noise hides whether it moved by more than {limit}%: it could have moved {could}. More runs or a quieter machine narrow that"
+            );
+        }
+        if let Some(more) = more {
+            let _ = writeln!(out, "    {}", what_it_takes(more, both.len(), n_main, n_change));
         }
     }
     let _ = writeln!(
@@ -228,12 +228,44 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failur
         counts[Verdict::CantTell as usize],
         counts[4],
     );
-    Ok(out)
+    Ok(Answer { text: out, hidden: hidden_metrics })
 }
 
-/// Every significant digit there is: the shortest text that reads back as the same number.
+/// What it would take to tell, for a metric with too few runs or too many ties.
+fn what_it_takes(more: More, metrics: usize, n_main: usize, n_change: usize) -> String {
+    let too_few = format!("too few runs to tell whether it changed: comparing {metrics} metrics,");
+    match more {
+        More::Runs { main, change, tied } => {
+            let takes = if tied { "with ties like these it takes about" } else { "it takes at least" };
+            format!("{too_few} {takes} {}", runs_to_go((n_main, main), (n_change, change)))
+        }
+        More::BeyondMax => format!("{too_few} it takes more than {MAX_RUNS} runs of each"),
+        More::TooTied { same, of } => format!(
+            "more runs won't help: {same} of the {of} runs have the same value, and values this tied can't show a difference \
+             at any number of runs up to {MAX_RUNS} of each (comparing {metrics} metrics)"
+        ),
+    }
+}
+
+/// How many runs it takes, from `(has, needs)` of main and of the change: for sides that are even the count of
+/// each, and otherwise what is missing on each, as one may have more than enough.
+fn runs_to_go(main: (usize, usize), change: (usize, usize)) -> String {
+    if main == change {
+        return format!("{} runs of each", main.1);
+    }
+    let missing: Vec<String> = [(main, "main"), (change, "the change")]
+        .iter()
+        .filter(|((has, needs), _)| needs > has)
+        .map(|((has, needs), side)| format!("{} more of {side}", needs - has))
+        .collect();
+    format!("{} ({} and {} in all)", missing.join(" and "), main.1, change.1)
+}
+
+/// Twelve significant digits, without the zeros at the end: enough for any count, and few enough to leave out
+/// what halving and subtracting add, as in 0.036499999999999755.
 fn number(value: f64) -> String {
-    let text = format!("{value:?}");
+    let rounded: f64 = format!("{value:.11e}").parse().unwrap_or(value);
+    let text = format!("{rounded:?}");
     text.strip_suffix(".0").map_or(text.clone(), str::to_string)
 }
 
@@ -247,6 +279,14 @@ fn significant(value: f64, signed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare(main: Vec<Run>, change: Vec<Run>) -> Result<String, Failure> {
+        within(main, change, None)
+    }
+
+    fn within(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> Result<String, Failure> {
+        super::compare(main, change, within).map(|answer| answer.text)
+    }
 
     fn run(file: &str, cpus: u32, metrics: &str) -> Run {
         let text = format!(
@@ -292,6 +332,43 @@ mod tests {
         assert!(!out.contains("SLOWER"), "{out}");
     }
 
+    /// Issue #17: 1 run against 20 was told "at least 4 runs of each".
+    #[test]
+    fn issue_17_uneven_runs_say_how_many_more_each_side_needs() {
+        let twenty: Vec<f64> = (0..20).map(|i| 100.0 + f64::from(i)).collect();
+        let out = compare(runs("main", &[100.5]), runs("change", &twenty)).expect("compare");
+        assert!(out.contains("it takes at least 1 more of main (2 and 20 in all)"), "{out}");
+        assert_eq!(runs_to_go((1, 4), (3, 4)), "3 more of main and 1 more of the change (4 and 4 in all)");
+        assert_eq!(runs_to_go((3, 4), (3, 4)), "4 runs of each");
+    }
+
+    /// Issue #17: values near the largest `f64` printed `inf%`.
+    #[test]
+    fn issue_17_no_percentage_is_infinite() {
+        let metric = |v: f64| format!(r#"{{"name":"balance","value":{v:e},"unit":"units","better":"higher"}}"#);
+        let side = |file: &str, v: f64| (0..5).map(|i| run(&format!("{file}{i}"), 4, &metric(v))).collect::<Vec<Run>>();
+        let out = compare(side("main", -1.7e308), side("change", 1.7e308)).expect("compare");
+        assert!(out.contains("balance: FASTER") && out.contains(", +200% [+200% to +200%]"), "{out}");
+        assert!(!out.contains("inf"), "{out}");
+    }
+
+    /// Without a limit, runs that differ by up to a fifth are "no real difference"; with one they show nothing.
+    #[test]
+    fn noise_that_could_hide_more_than_the_limit_is_cant_tell() {
+        let (main, change) = ([100.0, 90.0, 110.0, 95.0, 105.0], [101.0, 91.0, 109.0, 96.0, 104.0]);
+        assert!(compare(runs("main", &main), runs("change", &change)).expect("compare").contains("parse: NO REAL DIFFERENCE"));
+        let out = within(runs("main", &main), runs("change", &change), Some(5)).expect("compare");
+        assert!(out.contains("parse: CAN'T TELL"), "{out}");
+        assert!(out.contains("moved by more than 5%: it could have moved anywhere from -14.0% to +14.0%"), "{out}");
+        assert!(out.contains("0 no real difference, 1 can't tell"), "{out}");
+        // Quiet runs show that it moved by less, and a difference that is real stays so.
+        let quiet = |by: f64| [100.0, 100.1, 99.9, 100.2, 99.8].map(|v| v * by).to_vec();
+        let out = within(runs("main", &quiet(1.0)), runs("change", &quiet(1.001)), Some(5)).expect("compare");
+        assert!(out.contains("parse: NO REAL DIFFERENCE"), "{out}");
+        let out = within(runs("main", &quiet(1.0)), runs("change", &quiet(1.1)), Some(5)).expect("compare");
+        assert!(out.contains("parse: SLOWER"), "{out}");
+    }
+
     /// Issue #13: twenty runs each, one of them different, can never decide: it asked for 4 runs.
     #[test]
     fn issue_13_too_tied_says_more_runs_wont_help() {
@@ -320,7 +397,9 @@ mod tests {
     fn prints_significant_digits_not_four_decimals() {
         assert_eq!(number(0.000_012_34), "1.234e-5");
         assert_eq!(number(100.0), "100");
-        assert_eq!(number(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(number(0.1 + 0.2), "0.3");
+        assert_eq!(number(0.036_499_999_999_999_755), "0.0365");
+        assert_eq!(number(123_456_789_012.0), "123456789012");
         assert_eq!(significant(10.0, true), "+10.0");
         assert_eq!(significant(0.012_34, true), "+0.0123");
         assert_eq!(significant(-123.4, true), "-123");
