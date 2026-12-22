@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 /// The first argument with which cargo starts this program as its runner.
@@ -100,12 +100,17 @@ impl Runner {
         let Some(version) = cargo(directory, &["-vV"]) else { return Ok(None) };
         let Some(host) = version.lines().find_map(|line| line.strip_prefix("host: ")) else { return Ok(None) };
         #[expect(clippy::disallowed_methods, reason = "not a test: a folder of this process alone, removed at the end")]
-        let folder = std::env::temp_dir().join(format!("perf-report-{}", std::process::id()));
+        let mut temporary = std::env::temp_dir();
+        // Cargo splits the variable at spaces, so there can be none in the path of the link.
+        if temporary.to_string_lossy().contains(char::is_whitespace) {
+            temporary = "/tmp".into();
+        }
+        let folder = temporary.join(format!("perf-report-{}", std::process::id()));
         let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
         fs::create_dir(&folder).map_err(failed)?;
         let mut runner = Self { folder: folder.clone(), variable: Default::default(), replaces: false };
         File::create_new(folder.join(NOTES)).map_err(failed)?;
-        // Cargo splits the variable at spaces, so the program's own path can't be in it.
+        // The program's own path can have a space in it.
         let link = folder.join("perf-report");
         symlink(std::env::current_exe().map_err(failed)?, &link).map_err(failed)?;
         let variable = format!("CARGO_TARGET_{}_RUNNER", host.trim().to_uppercase().replace(['-', '.'], "_"));
@@ -169,7 +174,18 @@ fn build_folders(directory: &Path) -> Option<[PathBuf; 2]> {
     let text = cargo(Some(directory), &["metadata", "--no-deps", "--format-version", "1"])?;
     let metadata: serde_json::Value = serde_json::from_str(&text).ok()?;
     let target = metadata["target_directory"].as_str()?;
-    Some([target.into(), metadata["build_directory"].as_str().unwrap_or(target).into()])
+    // Cargo leaves the `..` of a relative folder in its config, so that one folder has a name for each directory.
+    let named_once = |folder: &str| {
+        Path::new(folder).components().fold(PathBuf::new(), |mut path, part| {
+            if part == Component::ParentDir {
+                path.pop();
+            } else {
+                path.push(part);
+            }
+            path
+        })
+    };
+    Some([named_once(target), named_once(metadata["build_directory"].as_str().unwrap_or(target))])
 }
 
 /// For two directories that cargo builds in one folder, a folder for each, as variables for cargo. In one folder cargo

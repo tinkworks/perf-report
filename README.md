@@ -39,7 +39,8 @@ doesn't count.
 - **`--only TEXT`**: only times with this in their name. Fewer metrics need fewer runs.
 - **`--within PERCENT`**: 5 if not given. "No real difference" is only said when the runs show that it moved by no more
   than this. When the noise could hide more, the answer is CAN'T TELL, with the range it could have moved in.
-- **`--out DIR`**: keeps a [report](docs/report.md) of each run, with the load average in its label, for `compare`.
+- **`--out DIR`**: keeps a [report](docs/report.md) of each run, with its place in the order and
+  the load average in its label, for `compare`.
 - **`--timeout SECONDS`**: the longest a run may take, 1800 if not given.
 - **`--exit CODE`**: what the command exits with when all is well, for a tool that exits 1 when it finds something.
 
@@ -54,11 +55,18 @@ compares the files:
   from nothing. These folders, `perf-report/*`, stay for the next time, a full build for each checkout: delete them
   when the disk matters. If both sides still ran one file, as with `--target-dir` in the command, there is no answer
   (exit code 2).
-- If a side runs another program than in its first run, its code was changed and built meanwhile, and `run` stops.
+- If a side runs another program than in its first run, its code was changed and built meanwhile, and `run` stops. It
+  also stops when cargo prints `Compiling` after the first run. For a command that builds each time on purpose, give
+  cargo `-q`.
 - If the two programs are the same byte for byte, a line says so.
 
 A command that is a path, such as `{}/target/release/tool`, is checked the same way, but nothing builds it: build both
 first.
+
+**Only programs that cargo or the command itself starts are compared**, not those they start in turn. The report says
+so each time. A benchmark that starts `CARGO_BIN_EXE_tool`, or an xtask, measures a program that perf-report doesn't
+see. If it was built again midway, only `Compiling` shows it, so don't give such a command `-q`. If both sides start it
+from one fixed path, both may measure the same build, and nothing shows it.
 
 **Anything else isn't seen:** a script, `make` or a shell that builds a program and starts it itself, a benchmark in
 Python, or a `--target` that isn't this machine's. The report then says "can't tell which program ran". Make sure

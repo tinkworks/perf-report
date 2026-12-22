@@ -102,12 +102,16 @@ fn without_commas(digits: &str) -> Option<String> {
     (grouped && !fraction.contains(',') && plain.parse::<f64>().is_ok()).then_some(plain)
 }
 
-/// `line` without the escape sequences that color it.
+/// `line` without the escape sequences that color it or clear a progress bar.
 fn without_colors(line: &str) -> String {
     let mut parts = line.split("\u{1b}[");
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {
-        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').strip_prefix('m').unwrap_or(part));
+        out.push_str(
+            part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+                .strip_prefix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(part),
+        );
     }
     out
 }
@@ -241,9 +245,33 @@ fn named(line: &str, last_line: &str, unread: &mut Vec<String>) -> Vec<(String, 
     out
 }
 
+/// The first package that cargo says it compiles, as `b v0.1.0 (/a/path)`, in what it printed on standard error.
+pub(crate) fn compiled(stderr: &str) -> Option<String> {
+    // Its progress bar goes back to the start of the line.
+    stderr.split(['\n', '\r']).find_map(|line| {
+        let line = without_colors(line);
+        let package = line.trim().strip_prefix("Compiling ")?.trim();
+        package.contains(" v").then(|| package.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cargo_compiles_is_found_in_color_too() {
+        for text in [
+            "    Blocking waiting\n   Compiling b v0.1.0 (/x)\n    Finished",
+            "\u{1b}[1m\u{1b}[92m   Compiling\u{1b}[0m b v0.1.0 (/x)\n",
+            "    Building [==> ] 1/2: b\r\u{1b}[K\u{1b}[1m\u{1b}[38;5;10m   Compiling\u{1b}[0m b v0.1.0 (/x)\r\n",
+        ] {
+            assert_eq!(compiled(text).as_deref(), Some("b v0.1.0 (/x)"), "{text:?}");
+        }
+        for text in ["", "    Finished `bench` profile\n     Running b.rs", "Compiling the grammar", "\u{1b}["] {
+            assert_eq!(compiled(text), None, "{text:?}");
+        }
+    }
 
     fn read(output: &str) -> Vec<(String, String)> {
         times(output).0.into_iter().map(|t| (t.name, format!("{} {}", t.digits, t.unit))).collect()

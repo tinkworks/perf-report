@@ -91,6 +91,8 @@ struct Output {
     took: Duration,
     stdout: String,
     programs: Vec<Program>,
+    /// The first package that cargo said it was compiling.
+    compiled: Option<String>,
 }
 
 /// What every run needs.
@@ -128,7 +130,7 @@ impl Bench<'_> {
         if let Some(runner) = &self.runner {
             programs.extend(runner.ran().map_err(Failure::NoAnswer)?);
         }
-        Ok(Output { took: out.took, stdout: stdout.into_owned(), programs })
+        Ok(Output { took: out.took, stdout: stdout.into_owned(), programs, compiled: output::compiled(&stderr) })
     }
 }
 
@@ -160,10 +162,35 @@ fn about_programs(sides: &[Side; 2], options: &Options) -> Result<String, Failur
                    the code changed between the runs, this comparison is wrong and doesn't say so\n"
             .into());
     }
+    let mut notes = String::new();
     if builds_differ && hashes(&main.programs) == hashes(&change.programs) {
-        return Ok("main and the change ran the same program, byte for byte: what changed is not in it\n".into());
+        notes.push_str("main and the change ran the same program, byte for byte: what changed is not in it\n");
     }
-    Ok(String::new())
+    // Always, as nobody can see whether they start others: a benchmark of a command-line tool does, and an xtask.
+    notes.push_str(
+        "only programs that cargo or the command itself starts were compared. If those start the one that is measured, make sure \
+         that each side starts its own\n",
+    );
+    Ok(notes)
+}
+
+/// Refuses a run after the first one that ran another program, or for which cargo built something. The second finds
+/// what the first can't see: a program that is started by the one cargo runs.
+fn same_build(side: &Side, output: &Output, run: usize) -> Result<(), Failure> {
+    let name = side.name;
+    if hashes(&output.programs) != hashes(&side.programs) {
+        return Err(no_answer(format!(
+            "{name} ran another program in run {run} than in its first run: it was built again meanwhile, so the runs are of two builds"
+        )));
+    }
+    if let Some(package) = &output.compiled {
+        return Err(no_answer(format!(
+            "cargo compiled {} again for {name} in run {run}, so the runs may be of two builds. If the command is meant to build each \
+             time, give cargo -q",
+            plain(package)
+        )));
+    }
+    Ok(())
 }
 
 /// Which side goes first in a round, 0 for main: chosen by chance for each. An order that is known has a rhythm,
@@ -318,13 +345,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
             let load = machine::load().map_err(Failure::NoAnswer)?;
             let output = bench.once(side)?;
             eprintln!("run {} of {}, {}: {:.1} s, load {load:.1}", round + 1, options.runs, side.name, output.took.as_secs_f64());
-            if hashes(&output.programs) != hashes(&side.programs) {
-                return Err(no_answer(format!(
-                    "{} ran another program in run {} than in its first run: it was built again meanwhile, so the runs are of two builds",
-                    side.name,
-                    round + 1
-                )));
-            }
+            same_build(side, &output, round + 1)?;
             let in_run = |e: String| no_answer(format!("{}, run {}: {e}", side.name, round + 1));
             let metrics = metrics(&output, options, &mut units).map_err(in_run)?;
             let now = names(&metrics);
@@ -334,7 +355,10 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
                     differing(&now, &side.names)
                 )));
             }
-            let machine = Machine { label: Some(format!("1-minute load {load:.2} before the run")), ..machine.clone() };
+            let machine = Machine {
+                label: Some(format!("run {} of {}, 1-minute load {load:.2} before it", loads.len() + 1, 2 * options.runs)),
+                ..machine.clone()
+            };
             let report = Report { version: VERSION, machine, metrics };
             let run = keep(&report, &format!("{}-{:02}.json", side.name, round + 1), options.out.as_deref()).map_err(in_run)?;
             side.runs.push(run);

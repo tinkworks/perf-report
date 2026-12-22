@@ -179,6 +179,11 @@ fn run_compares_what_a_benchmark_prints_and_keeps_reports_that_compare_reads() {
     assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
     assert!(stdout(&again).contains("parse: median: SLOWER"));
     assert!(fs::read_to_string(&files("main")[0]).expect("report").contains("1-minute load"));
+    // Every place in the order is in one report.
+    let all: String = files("main").iter().chain(&files("change")).map(|file| fs::read_to_string(file).expect("report")).collect();
+    for place in 1..=12 {
+        assert_eq!(all.matches(&format!("\"run {place} of 12, 1-minute load")).count(), 1, "{place}: {all}");
+    }
     // The same directory again would mix two comparisons.
     let out = run(&main, &change, &["--out", reports.to_str().expect("utf-8"), "--", "cat", "times.txt"]);
     assert_eq!(out.status.code(), Some(2));
@@ -351,6 +356,85 @@ fn a_script_that_starts_what_it_built_is_said_to_be_unseen() {
     assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
     let out = run_cargo(&sides[1], &sides[0], None, &["{}/target/release/b"]);
     assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
+}
+
+const ONLY_THESE: &str = "only programs that cargo or the command itself starts were compared";
+
+/// A benchmark that starts the crate's command-line tool, which prints the time.
+fn tool_crate(dir: &Path, name: &str, ms: u32, bench: &str) -> PathBuf {
+    let at = bench_crate(dir, name, bench);
+    fs::create_dir_all(at.join("src")).expect("create src");
+    fs::write(at.join("src/main.rs"), format!("fn main() {{ println!(\"b: {ms} ms\"); }}")).expect("write tool");
+    at
+}
+
+/// From the third review of #19: the benchmark's bytes stay, and the tool it starts was built again midway. Equal
+/// builds were SLOWER by 200%, and nothing said so.
+#[test]
+fn a_tool_that_the_benchmark_starts_and_that_is_built_again_stops_the_runs() {
+    let edits_the_tool = r#"fn main() {
+    std::process::Command::new(env!("CARGO_BIN_EXE_b")).status().unwrap();
+    let count = std::fs::read_to_string("count").unwrap_or_default() + "x";
+    std::fs::write("count", &count).unwrap();
+    if count.len() == 3 {
+        std::fs::write("src/main.rs", "fn main() { println!(\"b: 30 ms\"); }").unwrap();
+    }
+}"#;
+    let starts_the_tool = r#"fn main() { std::process::Command::new(env!("CARGO_BIN_EXE_b")).status().unwrap(); }"#;
+    let d = dir("tool_edited");
+    let main = tool_crate(&d, "main", 10, starts_the_tool);
+    let change = tool_crate(&d, "change", 10, edits_the_tool);
+    let out = run_cargo(&main, &change, None, &["cargo", "--color", "always", "bench", "--offline", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("cargo compiled b v0.0.0") && stderr(&out).contains("for change in run 3"), "{}", stderr(&out));
+}
+
+/// With a fixed path in a shared folder the tool can be the other side's, which can't be seen: the report says what was
+/// compared.
+#[test]
+fn the_report_says_that_only_what_cargo_starts_was_compared() {
+    let d = dir("fixed_path");
+    let starts_a_fixed_path = r#"fn main() { std::process::Command::new("../shared/release/b").status().unwrap(); }"#;
+    let change = tool_crate(&d, "change", 20, starts_a_fixed_path);
+    let main = tool_crate(&d, "main", 10, starts_a_fixed_path);
+    for at in [&main, &change] {
+        fs::create_dir_all(at.join(".cargo")).expect("create .cargo");
+        fs::write(at.join(".cargo/config.toml"), "[build]\ntarget-dir = \"../shared\"\n").expect("write config");
+    }
+    let built = Command::new("cargo")
+        .args(["build", "--offline", "-q", "--release"])
+        .current_dir(&main)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .expect("run cargo");
+    assert!(built.status.success(), "{}", stderr(&built));
+    let out = run_cargo(&main, &change, None, &["cargo", "bench", "--offline", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("each in its own folder"), "a relative folder in the config is seen as shared: {}", stderr(&out));
+    assert!(stdout(&out).contains(ONLY_THESE), "{}", stdout(&out));
+}
+
+/// Cargo splits its runner at spaces, and every run failed.
+#[test]
+fn a_temporary_folder_with_a_space_in_its_path_is_no_problem() {
+    let d = dir("space");
+    let temporary = d.join("a b");
+    fs::create_dir_all(&temporary).expect("create folder");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    let change = bench_crate(&d, "change", "fn main() { println!(\"b: 20 ms\"); }");
+    let out = Command::new(env!("CARGO_BIN_EXE_perf-report"))
+        .args(["run", "--runs", "4", "--timeout", "60", "--main"])
+        .arg(&main)
+        .arg("--change")
+        .arg(&change)
+        .args(["--", "cargo", "bench", "--offline", "-q", "--bench", "b"])
+        .env("TMPDIR", &temporary)
+        .output()
+        .expect("run perf-report");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}", stdout(&out));
 }
 
 /// Rustdoc runs each doc test through the runner and deletes it: `cargo test` had no answer.
