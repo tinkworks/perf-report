@@ -142,3 +142,414 @@ fn an_unknown_field_is_written_out() {
     assert!(message.contains("unknown field"), "{message}");
     assert!(!message.contains('\u{1b}'), "{message:?}");
 }
+
+/// A side of `run`: a directory whose "benchmark" is `cat times.txt`, so that every run prints the same.
+fn side(dir: &Path, name: &str, times: &str) -> PathBuf {
+    let side = dir.join(name);
+    fs::create_dir_all(&side).expect("create side");
+    fs::write(side.join("times.txt"), times).expect("write times");
+    side
+}
+
+/// `perf-report run --main MAIN --change CHANGE` with more words.
+fn run(main: &Path, change: &Path, more: &[&str]) -> Output {
+    let mut args = vec![Path::new("run"), Path::new("--main"), main, Path::new("--change"), change];
+    args.extend(more.iter().map(Path::new));
+    perf_report(&args)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn run_compares_what_a_benchmark_prints_and_keeps_reports_that_compare_reads() {
+    let d = dir("run");
+    let main = side(&d, "main", "parse: min 9.5 ms  median 10 ms\nlex:   2 ms\n");
+    let change = side(&d, "change", "parse: min 9.5 ms  median 12 ms\nlex:   2 ms\n");
+    let reports = d.join("reports");
+    let out = run(&main, &change, &["--runs", "6", "--out", reports.to_str().expect("utf-8"), "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("parse: median: SLOWER (ms, lower is better): main 10 ±0 (n=6), change 12 ±0 (n=6), +20.0%"), "{text}");
+    assert!(text.contains("parse: min: NO REAL DIFFERENCE") && text.contains("lex: NO REAL DIFFERENCE"), "{text}");
+    assert!(text.contains("1-minute load before each run"), "{text}");
+    let files = |prefix: &str| (1..=6).map(|i| reports.join(format!("{prefix}-{i:02}.json"))).collect::<Vec<PathBuf>>();
+    let again = compare(&files("main"), &files("change"));
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(stdout(&again).contains("parse: median: SLOWER"));
+    assert!(fs::read_to_string(&files("main")[0]).expect("report").contains("1-minute load"));
+    // Every place in the order is in one report.
+    let all: String = files("main").iter().chain(&files("change")).map(|file| fs::read_to_string(file).expect("report")).collect();
+    for place in 1..=12 {
+        assert_eq!(all.matches(&format!("\"run {place} of 12, 1-minute load")).count(), 1, "{place}: {all}");
+    }
+    // The same directory again would mix two comparisons.
+    let out = run(&main, &change, &["--out", reports.to_str().expect("utf-8"), "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("is not empty"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_takes_only_the_times_asked_for() {
+    let d = dir("only");
+    let main = side(&d, "main", "parse: 10 ms\nlex: 2 ms\n");
+    let out = run(&main, &main, &["--runs", "4", "--only", "lex", "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("lex: NO REAL DIFFERENCE") && !stdout(&out).contains("parse"), "{}", stdout(&out));
+    let out = run(&main, &main, &["--only", "format", "--", "cat", "times.txt"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("It prints:\nparse\nlex"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_times_the_command_itself_and_says_when_the_answers_differ() {
+    let d = dir("wall");
+    let main = side(&d, "main", "1 finding\n");
+    let change = side(&d, "change", "2 findings\n");
+    let out = run(&main, &change, &["--wall", "--runs", "4", "--", "cat", "{}/times.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("wall time: ") && stdout(&out).contains("print different output"), "{}", stdout(&out));
+    // grep finds nothing and says so with 1.
+    let args = ["--wall", "--runs", "4", "--exit", "1", "--", "grep", "nothing", "{}/times.txt"];
+    let out = run(&main, &main, &args);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("print different output"), "{}", stdout(&out));
+}
+
+#[test]
+fn run_without_an_answer_exits_2() {
+    let d = dir("run_fails");
+    let main = side(&d, "main", "parse: 10 ms\n");
+    let other = side(&d, "other", "format: 10 ms\n");
+    let quiet = side(&d, "quiet", "all is well\n");
+    let nowhere = d.join("nowhere");
+    let cat = ["--runs", "4", "--", "cat", "times.txt"];
+    for (change, args, message) in [
+        (&main, &["--runs", "4", "--", "cat", "missing.txt"][..], "main failed (exit status: 1)"),
+        (&main, &["--", "no-such-program-here"][..], "can't run no-such-program-here"),
+        (&main, &["--runs", "3", "--", "cat", "times.txt"][..], "3 runs of each can't decide 1 metrics"),
+        (&quiet, &cat[..], "change prints no time on standard output"),
+        (&other, &cat[..], "print no time with the same name: \"format\", \"parse\""),
+        (&nowhere, &cat[..], "is not a directory"),
+    ] {
+        let out = run(&main, change, args);
+        assert_eq!(out.status.code(), Some(2), "{message}: {}", stderr(&out));
+        assert!(stderr(&out).contains(message), "{message}: {}", stderr(&out));
+        assert_eq!(out.stdout, b"", "{message}");
+    }
+}
+
+/// A crate whose benchmark is `main`, with a workspace of its own so that cargo doesn't look above it.
+fn bench_crate(dir: &Path, name: &str, main: &str) -> PathBuf {
+    let at = dir.join(name);
+    fs::create_dir_all(&at).expect("create crate");
+    let manifest = "[package]\nname = \"b\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[lib]\npath = \"lib.rs\"\nbench = false\n\n[[bench]]\nname = \"b\"\npath = \"b.rs\"\nharness = false\n";
+    fs::write(at.join("Cargo.toml"), manifest).expect("write manifest");
+    fs::write(at.join("lib.rs"), "").expect("write lib");
+    fs::write(at.join("b.rs"), main).expect("write bench");
+    at
+}
+
+/// `perf-report run` of 4 runs with cargo, and with `target` as `CARGO_TARGET_DIR` if there is one.
+fn run_cargo(main: &Path, change: &Path, target: Option<&Path>, cargo: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_perf-report"));
+    command.args(["run", "--runs", "4", "--timeout", "120", "--main"]).arg(main).arg("--change").arg(change).arg("--");
+    command.args(cargo).env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_BUILD_DIR").env_remove("CARGO_BUILD_TARGET_DIR");
+    if let Some(target) = target {
+        command.env("CARGO_TARGET_DIR", target);
+    }
+    command.output().expect("run perf-report")
+}
+
+/// From the review of #19: in one target folder cargo took the change for built already and ran main's program for
+/// both: a change twice as slow was NO REAL DIFFERENCE.
+#[test]
+fn two_checkouts_with_one_target_folder_are_built_apart() {
+    let d = dir("shared_target");
+    // The change is older than main's build, as a checkout made earlier is.
+    let change = bench_crate(&d, "change", "fn main() { println!(\"b: 20 ms\"); }");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    let bench = ["cargo", "bench", "--offline", "-q", "--bench", "b"];
+    let out = run_cargo(&main, &change, Some(&d.join("target")), &bench);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b: SLOWER") && stdout(&out).contains("+100%"), "{}", stdout(&out));
+    // A folder in the command itself can't be set apart: no answer, and not a wrong one.
+    let folder = d.join("asked");
+    let mut asked = bench.to_vec();
+    asked.extend(["--target-dir", folder.to_str().expect("utf-8")]);
+    let out = run_cargo(&main, &change, None, &asked);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("main and the change both ran ") && stderr(&out).contains("was not built"), "{}", stderr(&out));
+}
+
+/// From the review of #19: the stop looked for cargo's `Compiling`, which `-q` doesn't print and color hides.
+#[test]
+fn code_that_changes_between_the_runs_stops_them_whatever_cargo_prints() {
+    // On its third run the change's benchmark edits its own source, for the next one.
+    let edits_itself = r#"fn main() {
+    println!("b: 20 ms");
+    let count = std::fs::read_to_string("count").unwrap_or_default() + "x";
+    std::fs::write("count", &count).unwrap();
+    if count.len() == 3 {
+        std::fs::write("b.rs", "fn main() { println!(\"b: 30 ms\"); }").unwrap();
+    }
+}"#;
+    for (name, cargo) in [
+        ("quiet", &["cargo", "bench", "--offline", "-q", "--bench", "b"][..]),
+        ("color", &["cargo", "--color", "always", "bench", "--offline", "--bench", "b"][..]),
+    ] {
+        let d = dir(&format!("edited_{name}"));
+        let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+        let change = bench_crate(&d, "change", edits_itself);
+        let out = run_cargo(&main, &change, None, cargo);
+        assert_eq!(out.status.code(), Some(2), "{name}: {}", stdout(&out));
+        assert!(stderr(&out).contains("change ran another program in run 3"), "{name}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn run_leaves_to_chance_which_side_goes_first() {
+    let d = dir("order");
+    let main = side(&d, "main", "parse: 10 ms\n");
+    let change = side(&d, "change", "parse: 10 ms\n");
+    let out = run(&main, &change, &["--runs", "20", "--", "cat", "times.txt"]);
+    let text = stderr(&out);
+    let order: Vec<&str> =
+        text.lines().filter_map(|l| l.strip_prefix("run ")?.split_once(", ")?.1.split_once(':')).map(|(side, _)| side).collect();
+    assert_eq!(order.len(), 40, "{text}");
+    assert!(order.chunks(2).all(|round| round[0] != round[1]), "each side once in a round: {text}");
+    // By chance one side is first in all 20 rounds in one of 500,000 tests.
+    for side in ["main", "change"] {
+        assert!(order.chunks(2).any(|round| round[0] == side), "{side} is never first: {text}");
+    }
+}
+
+const CANT_TELL_WHICH: &str = "can't tell which program ran";
+
+/// From the second review of #19: a script that builds in a shared folder and starts the program itself ran main's
+/// for both, NO REAL DIFFERENCE, and nothing said so. perf-report can't see it, and says that.
+#[test]
+fn a_script_that_starts_what_it_built_is_said_to_be_unseen() {
+    let d = dir("unseen");
+    let script = "cargo build --offline -q --release --target-dir ../shared && exec ../shared/release/b\n";
+    // The change is older than main's build.
+    let sides = ["change", "main"].map(|name| {
+        let at = bench_crate(&d, name, "");
+        fs::create_dir_all(at.join("src")).expect("create src");
+        let ms = if name == "main" { 10 } else { 20 };
+        fs::write(at.join("src/main.rs"), format!("fn main() {{ println!(\"b: {ms} ms\"); }}")).expect("write main");
+        fs::write(at.join("bench.sh"), format!("#!/bin/sh\n{script}")).expect("write script");
+        at
+    });
+    for command in [&["sh", "bench.sh"][..], &["/bin/sh", "bench.sh"]] {
+        let out = run_cargo(&sides[1], &sides[0], None, command);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stdout(&out).contains(CANT_TELL_WHICH), "{command:?}: {}", stdout(&out));
+        assert!(!stdout(&out).contains("byte for byte"), "{command:?}: {}", stdout(&out));
+    }
+    // A script that leaves the start to cargo is seen, and so is a program by its path.
+    for at in &sides {
+        fs::write(at.join("bench.sh"), "cargo run --offline -q --release\n").expect("write script");
+    }
+    let out = run_cargo(&sides[1], &sides[0], None, &["sh", "bench.sh"]);
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
+    let out = run_cargo(&sides[1], &sides[0], None, &["{}/target/release/b"]);
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
+}
+
+const ONLY_THESE: &str = "only programs that cargo or the command itself starts were compared";
+
+/// A benchmark that starts the crate's command-line tool, which prints the time.
+fn tool_crate(dir: &Path, name: &str, ms: u32, bench: &str) -> PathBuf {
+    let at = bench_crate(dir, name, bench);
+    fs::create_dir_all(at.join("src")).expect("create src");
+    fs::write(at.join("src/main.rs"), format!("fn main() {{ println!(\"b: {ms} ms\"); }}")).expect("write tool");
+    at
+}
+
+/// From the third review of #19: the benchmark's bytes stay, and the tool it starts was built again midway. Equal
+/// builds were SLOWER by 200%, and nothing said so.
+#[test]
+fn a_tool_that_the_benchmark_starts_and_that_is_built_again_stops_the_runs() {
+    let edits_the_tool = r#"fn main() {
+    std::process::Command::new(env!("CARGO_BIN_EXE_b")).status().unwrap();
+    let count = std::fs::read_to_string("count").unwrap_or_default() + "x";
+    std::fs::write("count", &count).unwrap();
+    if count.len() == 3 {
+        std::fs::write("src/main.rs", "fn main() { println!(\"b: 30 ms\"); }").unwrap();
+    }
+}"#;
+    let starts_the_tool = r#"fn main() { std::process::Command::new(env!("CARGO_BIN_EXE_b")).status().unwrap(); }"#;
+    let d = dir("tool_edited");
+    let main = tool_crate(&d, "main", 10, starts_the_tool);
+    let change = tool_crate(&d, "change", 10, edits_the_tool);
+    let out = run_cargo(&main, &change, None, &["cargo", "--color", "always", "bench", "--offline", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("cargo compiled b v0.0.0") && stderr(&out).contains("for change in run 3"), "{}", stderr(&out));
+}
+
+/// With a fixed path in a shared folder the tool can be the other side's, which can't be seen: the report says what was
+/// compared.
+#[test]
+fn the_report_says_that_only_what_cargo_starts_was_compared() {
+    let d = dir("fixed_path");
+    let starts_a_fixed_path = r#"fn main() { std::process::Command::new("../shared/release/b").status().unwrap(); }"#;
+    let change = tool_crate(&d, "change", 20, starts_a_fixed_path);
+    let main = tool_crate(&d, "main", 10, starts_a_fixed_path);
+    for at in [&main, &change] {
+        fs::create_dir_all(at.join(".cargo")).expect("create .cargo");
+        fs::write(at.join(".cargo/config.toml"), "[build]\ntarget-dir = \"../shared\"\n").expect("write config");
+    }
+    let built = Command::new("cargo")
+        .args(["build", "--offline", "-q", "--release"])
+        .current_dir(&main)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .expect("run cargo");
+    assert!(built.status.success(), "{}", stderr(&built));
+    let out = run_cargo(&main, &change, None, &["cargo", "bench", "--offline", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("each in its own folder"), "a relative folder in the config is seen as shared: {}", stderr(&out));
+    assert!(stdout(&out).contains(ONLY_THESE), "{}", stdout(&out));
+}
+
+/// Cargo splits its runner at spaces, and every run failed.
+#[test]
+fn a_temporary_folder_with_a_space_in_its_path_is_no_problem() {
+    let d = dir("space");
+    let temporary = d.join("a b");
+    fs::create_dir_all(&temporary).expect("create folder");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    let change = bench_crate(&d, "change", "fn main() { println!(\"b: 20 ms\"); }");
+    let out = Command::new(env!("CARGO_BIN_EXE_perf-report"))
+        .args(["run", "--runs", "4", "--timeout", "60", "--main"])
+        .arg(&main)
+        .arg("--change")
+        .arg(&change)
+        .args(["--", "cargo", "bench", "--offline", "-q", "--bench", "b"])
+        .env("TMPDIR", &temporary)
+        .output()
+        .expect("run perf-report");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}", stdout(&out));
+}
+
+/// Rustdoc runs each doc test through the runner and deletes it: `cargo test` had no answer.
+#[test]
+fn doc_tests_that_are_gone_after_the_run_dont_matter() {
+    let d = dir("doc_tests");
+    let sides = [10, 20].map(|ms| {
+        let at = bench_crate(&d, &format!("ms{ms}"), "fn main() {}");
+        let lib = format!("/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() {{}}\n#[test]\nfn t() {{ println!(\"\\nb: {ms} ms\"); }}\n");
+        fs::write(at.join("lib.rs"), lib).expect("write lib");
+        at
+    });
+    let out = run_cargo(&sides[0], &sides[1], None, &["cargo", "test", "--offline", "-q", "--", "--nocapture"]);
+    // `--nocapture` goes to the doc tests as well.
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b: SLOWER"), "{}", stdout(&out));
+}
+
+/// The inner one's runner was the outer one, which started itself again without end.
+#[test]
+fn perf_report_can_time_a_perf_report() {
+    let d = dir("nested");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    let change = bench_crate(&d, "change", "fn main() { println!(\"b: 20 ms\"); }");
+    let program = env!("CARGO_BIN_EXE_perf-report");
+    let out = Command::new(program)
+        .args(["run", "--wall", "--runs", "4", "--timeout", "60", "--main"])
+        .arg(&main)
+        .arg("--change")
+        .arg(&change)
+        .args(["--", program, "run", "--runs", "4", "--main", ".", "--change", "."])
+        .args(["--", "cargo", "bench", "--offline", "-q", "--bench", "b"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run perf-report");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains(CANT_TELL_WHICH), "the outer one sees the programs too: {}", stdout(&out));
+}
+
+#[test]
+fn a_runner_in_cargos_config_is_said_to_be_left_out() {
+    let d = dir("config_runner");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    fs::create_dir_all(main.join(".cargo")).expect("create .cargo");
+    fs::write(main.join(".cargo/config.toml"), "[target.'cfg(all())']\nrunner = \"false\"\n").expect("write config");
+    let out = run_cargo(&main, &main, None, &["cargo", "bench", "--offline", "-q", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(text.matches("names a runner for cargo: it was not used").count(), 1, "{text}");
+}
+
+/// Waits until nothing runs with `id` as its process id, or fails.
+fn is_gone(id: &str) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        let out = Command::new("/bin/ps").args(["-o", "stat=", "-p", id]).output().expect("run ps");
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if state.is_empty() || state.starts_with('Z') {
+            return true;
+        }
+    }
+    false
+}
+
+/// A script that starts `sleep` in the background, writes its process id to `id` and then runs `last`.
+fn starts_a_sleep(dir: &Path, last: &str) -> PathBuf {
+    let script = dir.join("bench.sh");
+    fs::write(&script, format!("sleep 60 &\necho $! >id.new\nmv id.new id\n{last}\n")).expect("write script");
+    script
+}
+
+#[test]
+fn a_run_that_takes_too_long_is_stopped_with_what_it_started() {
+    let d = dir("too_long");
+    starts_a_sleep(&d, "wait");
+    let out = run(&d, &d, &["--timeout", "1", "--", "sh", "bench.sh"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("main: stopped after 1 s"), "{}", stderr(&out));
+    assert!(is_gone(fs::read_to_string(d.join("id")).expect("id").trim()));
+}
+
+/// Something left behind that holds the output was waited for: 3 s a run in the review's case.
+#[test]
+fn what_a_run_leaves_behind_is_stopped() {
+    let d = dir("left_behind");
+    starts_a_sleep(&d, "echo parse: 10 ms");
+    let started = std::time::Instant::now();
+    let out = run(&d, &d, &["--runs", "4", "--timeout", "20", "--", "sh", "bench.sh"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("both sides are one build"), "{}", stdout(&out));
+    assert!(started.elapsed() < std::time::Duration::from_secs(50));
+    assert!(is_gone(fs::read_to_string(d.join("id")).expect("id").trim()));
+}
+
+#[test]
+fn stopping_perf_report_stops_the_benchmark() {
+    let d = dir("stopped");
+    starts_a_sleep(&d, "wait");
+    let child = Command::new(env!("CARGO_BIN_EXE_perf-report"))
+        .args(["run", "--timeout", "20", "--main"])
+        .arg(&d)
+        .arg("--change")
+        .arg(&d)
+        .args(["--", "sh", "bench.sh"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start perf-report");
+    let started = std::time::Instant::now();
+    while !d.join("id").exists() && started.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    let killed = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("run kill");
+    assert!(killed.success());
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("told to stop"), "{}", stderr(&out));
+    assert!(is_gone(fs::read_to_string(d.join("id")).expect("id").trim()));
+}

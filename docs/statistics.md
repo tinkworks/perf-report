@@ -26,13 +26,14 @@ group have a rank sum as far from the middle as the real one. That count is the 
 numbers. Ties get the mean of their ranks (doubled, to stay whole). It assumes only that the runs are exchangeable if
 nothing changed. It uses ranks, so an outlier counts as one rank however far out it is. There is no random number and
 no approximation. The decision uses no floating-point arithmetic either: the runs are ordered by their value, and the
-medians and spreads of rules 2 and 3 are worked out as exact whole numbers (every finite `f64` is a whole number of its
-lowest bit, so the sum, difference and halving of medians are exact in 128-bit integers). The answer is the same on every
-machine, for every order of the files and in any unit that scales by a power of two. A number is the `f64` nearest to
-what the file says, so 2% that is exact in decimal but not in binary (0.1 to 0.102) is decided on the binary values.
-The medians printed are rounded to `f64` and take no part in the decision. If the values of one metric span more than
-100 bits, from the top bit of the largest to the lowest bit set in any (a ratio of 1e15 between the largest and the
-smallest is fine, with digits to the end of an `f64`), 128 bits do not hold them: that is exit code 2, not a guess.
+medians and spreads of rules 2 and 3 are worked out as exact whole numbers (every finite `f64` is a whole number of
+its lowest bit, so the sum, difference and halving of medians are exact in 128-bit integers). The answer is the same
+on every machine, for every order of the files and in any unit that scales by a power of two. A number is the `f64`
+nearest to what the file says, so 2% that is exact in decimal but not in binary (0.1 to 0.102) is decided on the
+binary values. The medians printed are rounded to `f64` and take no part in the decision. If the values of one metric
+span more than 100 bits, from the top bit of the largest to the lowest bit set in any (a ratio of 1e15 between the
+largest and the smallest is fine, with digits to the end of an `f64`), 128 bits do not hold them: that is exit code 2,
+not a guess.
 
 A rank test says that the two sides differ, not by how much. The estimate that goes with it is the **shift**: the
 median of the differences of every run of the change from every run of main (the Hodges-Lehmann estimate; 20 runs
@@ -52,19 +53,70 @@ A metric is **faster** or **slower** when all three hold:
    than the noise main shows by itself.
 
 Faster and slower mean better and worse for the direction the report gives (`better`: `lower` or `higher`). The
-direction is the rank test's, and the percentage printed is the shift as a share of main's median: the verdict, the
-test that decided it and the number beside it are about one effect.
+direction is the rank test's. The percentage printed is the median of the ratios of every pair, less 1. A ratio is
+over 1 when the difference is over 0, so it leans the way the shift does. It is nearly the shift as a share of main's
+median, which rule 2 uses, and can differ from it in the last digits.
+
+### The range
+
+Beside the percentage stands its 95% interval: the ratios of the pairs from the k-th smallest to the k-th largest,
+with k counted from the exact distribution of the rank test (14 of 64 for 8 runs each). Those are the ratios by which
+main's runs could be multiplied without the test, at 1 in 20, telling them from the change's. It takes 4 runs of each,
+or 3 and 5. It is for each metric alone, without Holm's correction, so with many metrics one can leave out 0% and
+still not be real. With ties it is wider than it need be.
+
+An earlier version took the interval of the differences and divided it by main's median, as if the median of a few
+runs were the true one. For a change that doubles a time, at 8 runs, it held the true change only 89% (normal) and 86%
+(skewed) of the time, in 1000 draws.
+
+How often the interval has the true typical ratio in it, of 4000 draws for each kind of noise (normal, skewed):
+
+| Change to main | 4 runs of each | 8 | 20 |
+| --- | --- | --- | --- |
+| **Every run is multiplied**, by any ratio | 97.6%, 96.9% | 95.6%, 95.2% | 95.2%, 95.5% |
+| **Runs move, noise as wide as before**: 0.5 | 96.5%, 96.7% | 94.3%, 93.9% | 94.0%, 94.2% |
+| 1.1 | 97.5%, 97.3% | 95.0%, 95.1% | 94.9%, 95.1% |
+| 2 | 97.0%, 95.9% | 94.3%, 94.3% | 94.5%, 94.2% |
+| 4 | 94.6%, 93.5% | 93.1%, 92.8% | 93.7%, 92.7% |
+
+When every run is multiplied, noise and all, the interval holds as often as it says, for any noise: it is the exact
+test turned round. When a large change leaves the noise as wide as it was, the two sides have different shapes, and it
+holds up to 2.3 points less often. The table is from `cargo test --release rates -- --nocapture`, with a fixed seed; a
+test asserts the first row.
+
+Values that aren't all over 0 have no ratio. The interval printed is then of the difference, in the metric's unit, and
+the percentage is the shift as a share of main's median.
+
 
 **When the medians move the other way.** A metric with two modes, such as a cache hit or miss, can move them apart:
 main hits at 100 and misses at 200 (11 and 9 of 20 runs), the change hits at 103 and misses at 90. The median rose 3%,
-the mean fell 33%, and the change is lower in 70% of the pairs; the rank test says lower (two-sided p = 0.027, counted exactly with the ties). The
-verdict is **faster**, by the shift of -10%, and a line under it says the medians moved the other way, by +3%.
-Naming the direction from the medians, as an earlier version did, called this slower. Answering "no real difference"
-would hide a difference the test showed, and "can't tell" means that no deal of the runs could have been real, which
-isn't so here. Neither choice changes how often noise is called a change: that rate is the rank test's, at most 1 in
-20 for all metrics together, and a rule that names fewer can only lower it.
+the mean fell 33%, and the change is lower in 70% of the pairs; the rank test says lower (two-sided p = 0.027, counted
+exactly with the ties). The verdict is **faster**, by the shift of -10%, and a line under it says the medians moved
+the other way, by +3%. Naming the direction from the medians, as an earlier version did, called this slower. Answering
+"no real difference" would hide a difference the test showed, and "can't tell" means that no deal of the runs could
+have been real, which isn't so here. Neither choice changes how often noise is called a change: that rate is the rank
+test's, at most 1 in 20 for all metrics together, and a rule that names fewer can only lower it.
 
 Otherwise the metric is **no real difference**, unless the runs could not have decided, when it is **can't tell**.
+
+**With a limit** (`--within 5`; `run` has it unless told otherwise, `compare` only when asked), "no real difference"
+must be shown and not only left standing: both ends of the range must be within 5% of main (of main's median, for
+values that aren't all over 0). If they aren't, a change of more than that may be hidden in the noise, and the answer
+is **can't tell**. "Faster" and "slower" are not touched, so the limit can't make noise a change.
+
+## Runs in turn
+
+`run` takes main and the change in turn, so load and slow drift fall on both sides, and chance decides which goes
+first in each round. The rank test doesn't use the pairs. Noise that a round shares, as when the machine is busy for
+one of them, then makes the range wider than a test of the pairs would, and never makes a false change likelier. A
+paired test could find more on a busy machine; it isn't built.
+
+Noise with a rhythm of a few runs is worse: neighboring runs then differ in a fixed way, and not every deal of the
+runs is as likely as every other, which is what the test counts on. Any known order has a rhythm that gives one side
+all the slow runs, so the order is left to chance. In a simulation of equal builds whose speed swings by 15% either
+way, 1000 comparisons for each rhythm, that calls a change real in up to 14% with 8 runs of each and 10% with 20, for
+rhythms of 2 to 3.3 runs, and in 5% or less from 4 runs on. That is more than 1 in 20, so repeat a surprising answer.
+The numbers are from `cargo test --release rates -- --nocapture`.
 
 ## Many metrics: Holm's correction
 
@@ -91,6 +143,10 @@ smallest p-value is 1 in 7 and no result of these runs could be real, though the
 difference" only when the runs could have shown one and didn't. The tests check this against every small case, listing
 every deal: "can't tell" if and only if no deal of the same values has a p-value of 1 in 20 or less.
 
+**Uneven sides.** With 1 run of main and 20 of the change, "4 runs of each" would ask for nothing the change lacks. The
+report then names what each side misses: the fewest runs in all that could decide, and of those the most even, here 1
+more of main.
+
 **How many runs ties need.** The count in the table below is for values that are all different. For runs with ties,
 the report carries the ties over to more runs in proportion: each group of equal values keeps its share of the runs,
 and values seen once stay all different. It names the fewest runs of each side, more than it has, at which such runs
@@ -115,15 +171,16 @@ the fourth.
 | 100 | 8 |
 | 1000 | 9 |
 
-At the fewest runs only complete separation counts, so a real but small shift is often missed. The README has how often
-a 10% shift is found at 4 and at 8 runs. "No real difference" at 4 runs means no difference that is large compared
-with the noise; it doesn't rule out a small one. The table is for values that are all different: a metric with many equal values can need more runs than it says.
+At the fewest runs only complete separation counts, so a real but small shift is often missed. The README has how
+often a 10% shift is found at 4 and at 8 runs. "No real difference" at 4 runs means no difference that is large
+compared with the noise; it doesn't rule out a small one. The table is for values that are all different: a metric
+with many equal values can need more runs than it says.
 
 **Heavy tails.** With 8 runs a 10% shift on 3% noise is found at least 80 times in 100 in every kind of noise the
-README lists but Cauchy, whose tail is so long it has no mean: there it takes 12 runs. A rank test whose scores give
-the most extreme ranks less weight finds more in such noise, and less in noise without long tails. It isn't used: the
-shift printed is what the rank-sum test tests, the counts of the best deal and of the runs that ties need are for rank
-sums, and the scores would be chosen for a tail the runs may not have. Neither choice changes how often noise is
+README lists but Cauchy, whose tail is so long it has no mean: there it takes about 12 runs. A rank test whose scores
+give the most extreme ranks less weight finds more in such noise, and less in noise without long tails. It isn't used:
+the shift printed is what the rank-sum test tests, the counts of the best deal and of the runs that ties need are for
+rank sums, and the scores would be chosen for a tail the runs may not have. Neither choice changes how often noise is
 called a change: any exact permutation test keeps it at 1 in 20.
 
 A metric in the runs of only one side is not compared and is named in the report as `NOT COMPARED`. It does not count

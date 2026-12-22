@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The only version of the format that exists.
 pub(crate) const VERSION: u64 = 1;
@@ -18,7 +18,7 @@ const MAX_UNIT: usize = 32;
 /// Units of time: a value in one of them can't be negative.
 const TIME_UNITS: [&str; 4] = ["ns", "us", "ms", "s"];
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Better {
     Lower,
@@ -35,7 +35,7 @@ impl Better {
 }
 
 /// What makes two machines the same kind: runs on different kinds are not compared.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Machine {
     pub(crate) os: String,
@@ -44,7 +44,7 @@ pub(crate) struct Machine {
     pub(crate) cpus: u32,
     pub(crate) memory_gib: u32,
     /// Free text, such as a runner's name. Not part of the kind.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) label: Option<String>,
 }
 
@@ -73,7 +73,7 @@ impl Machine {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Metric {
     pub(crate) name: String,
@@ -82,11 +82,10 @@ pub(crate) struct Metric {
     pub(crate) better: Better,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Report {
-    #[expect(dead_code, reason = "checked before the report is read as a whole")]
-    version: u64,
+    pub(crate) version: u64,
     pub(crate) machine: Machine,
     pub(crate) metrics: Vec<Metric>,
 }
@@ -157,7 +156,7 @@ impl Report {
 /// `text` with control characters written out, for a message that has a name from the file in it: an
 /// unknown field's name is whatever the file says, and must not move the cursor or recolour the
 /// terminal.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
