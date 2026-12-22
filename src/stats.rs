@@ -827,6 +827,49 @@ mod tests {
         assert_eq!(range(&main, &[50.0, 100.0, 100.0, 200.0]), Some(Range::Percent(-50.0, 100.0)));
     }
 
+    /// Equal builds on a machine whose speed swings by 15% either way in a fixed rhythm, main and the change in turn. The
+    /// rank test counts on any deal of the runs being as likely as any other, which such noise isn't. With the first of
+    /// each round chosen by chance no rhythm makes one side slow for good; with a known order some rhythm always does.
+    #[test]
+    fn rates_of_calling_a_rhythm_real() {
+        let mut rng = Rng(10);
+        // 20 runs take too long without `--release`.
+        for &runs in if cfg!(debug_assertions) { &[8][..] } else { &[8, 20] } {
+            let mut most = 0;
+            // In runs, times 10.
+            for rhythm in [20, 25, 30, 33, 40, 43, 60, 80, 160] {
+                let mut called = 0;
+                for _ in 0..TRIALS / 4 {
+                    let start = rng.uniform();
+                    let mut speed = |at: usize| {
+                        let turns = start + f64::from(u32::try_from(at * 10).expect("few")) / f64::from(rhythm);
+                        let swing = 4.0 * (turns.fract() - 0.5).abs() - 1.0;
+                        100.0 + 15.0 * swing + rng.normal()
+                    };
+                    let mut first = Vec::new();
+                    let mut second = Vec::new();
+                    for round in 0..runs {
+                        first.push(speed(2 * round));
+                        second.push(speed(2 * round + 1));
+                    }
+                    for (a, b) in first.iter_mut().zip(&mut second) {
+                        if rng.uniform() < 0.5 {
+                            std::mem::swap(a, b);
+                        }
+                    }
+                    called += usize::from(matches!(one(&first, &second), Verdict::Faster | Verdict::Slower));
+                }
+                eprintln!(
+                    "rates of a rhythm of {:.1} runs, {runs} runs of each: called real {called} of {}",
+                    f64::from(rhythm) / 10.0,
+                    TRIALS / 4
+                );
+                most = most.max(called);
+            }
+            assert!(!at_least_percent(most, TRIALS / 4, 20), "{runs}: {most}");
+        }
+    }
+
     /// How often the printed range has the true typical ratio in it: the median of the ratios of all the runs there
     /// could be. When the change multiplies every run, noise and all, that is the rank test's own level, 95% or a
     /// little over. When it moves the runs and their noise stays as wide, it is near that. How large the noise is

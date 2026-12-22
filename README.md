@@ -25,8 +25,8 @@ perf-report run --main ../before --change . --only "lex and parse: median" -- ca
 perf-report run --wall --main ../before --change . -- {}/target/release/tool --some-option
 ```
 
-The same command runs for two builds in turn, and which goes first changes without a fixed rhythm, so that what else
-the machine does meets both. It runs in each side's directory, such as two worktrees; with `{}` in it, it runs where
+The same command runs for two builds in turn, and chance decides which goes first each time, so that what else the
+machine does meets both. It runs in each side's directory, such as two worktrees; with `{}` in it, it runs where
 you are, with the side in place of `{}`. No shell reads it. The first run of each side builds and fills caches, and
 doesn't count.
 
@@ -34,7 +34,7 @@ doesn't count.
   with a unit from `ps` to `s`, named by the text before it. `lex: min 2.3 ms median 2.4 ms` is `lex: min` and
   `lex: median`. Of Criterion's three numbers it takes the middle one, and it reads libtest's `ns/iter`. With `--wall`
   it is how long the command itself took, and a line says when the two builds print different output. What looks like
-  a time and can't be read, such as `1,5 ms` or `1m 10s`, is named and not guessed.
+  a time and can't be read, such as `1,5 ms` or `2 min 3 s`, is named and not guessed.
 - **`--runs N`**: runs of each side, 8 if not given, 20 at most. Too few to decide is an error before they are taken.
 - **`--only TEXT`**: only times with this in their name. Fewer metrics need fewer runs.
 - **`--within PERCENT`**: 5 if not given. "No real difference" is only said when the runs show that it moved by no more
@@ -45,19 +45,26 @@ doesn't count.
 
 To learn a machine's noise, give the same build as both sides.
 
-**Which build ran** is checked, not assumed. perf-report makes itself cargo's runner for the time, so cargo tells it
-each program it runs, and compares the files:
+**Which build ran** is checked for `cargo run`, `cargo bench` and `cargo test`, also from a script, and for a program
+given by its path. perf-report makes itself cargo's runner for the time, so cargo tells it each program it runs, and
+compares the files:
 
 - When cargo builds both directories in one target folder (`CARGO_TARGET_DIR`, or cargo's config), it can take the
   change for built already and run main's program again. Each side then gets a folder of its own below that one, built
-  from nothing. If both sides still ran one file, as with `--target-dir` in the command, there is no answer (exit code
-  2).
+  from nothing. These folders, `perf-report/*`, stay for the next time, a full build for each checkout: delete them
+  when the disk matters. If both sides still ran one file, as with `--target-dir` in the command, there is no answer
+  (exit code 2).
 - If a side runs another program than in its first run, its code was changed and built meanwhile, and `run` stops.
 - If the two programs are the same byte for byte, a line says so.
 
 A command that is a path, such as `{}/target/release/tool`, is checked the same way, but nothing builds it: build both
-first. A runner set in cargo's config files isn't used meanwhile; one in the environment is. For a `--target` that isn't
-this machine's, cargo doesn't say what it ran, and a line says that.
+first.
+
+**Anything else isn't seen:** a script, `make` or a shell that builds a program and starts it itself, a benchmark in
+Python, or a `--target` that isn't this machine's. The report then says "can't tell which program ran". Make sure
+yourself that each side builds in a folder of its own, or let the script use `cargo run`.
+
+A runner set in cargo's config files isn't used meanwhile, and a line says so; one in the environment is.
 
 In a build scheduler, put the whole `perf-report run ...` in one grant, not the command inside it: with `--wall`,
 waiting for a grant would count as the command's time. The benchmark runs in a process group of its own. When

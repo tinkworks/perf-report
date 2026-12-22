@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -105,7 +106,8 @@ impl Bench<'_> {
         let mut command = Command::new(&side.program);
         command.args(&side.args).envs(side.environment.iter().map(|(k, v)| (k, v)));
         if let Some(runner) = &self.runner {
-            command.envs(runner.environment().iter().map(|(k, v)| (k, v)));
+            let (name, value) = runner.variable();
+            command.env(name, value);
         }
         if let Some(directory) = &side.directory {
             command.current_dir(directory);
@@ -142,29 +144,33 @@ fn about_programs(sides: &[Side; 2], options: &Options) -> Result<String, Failur
         return Ok("both sides are one build: any difference is noise\n".into());
     }
     let asked_for = usize::from(main.program.components().count() > 1);
-    let built = |side: &Side| side.programs[asked_for..].to_vec();
+    let (given, built): (Vec<_>, Vec<_>) = [main, change].map(|side| side.programs.split_at(asked_for)).into_iter().unzip();
     // After `--` a side's name is an argument of the program: one program for both is then what was asked for.
     let builds_differ = main.directory.is_some() || options.command.iter().take_while(|w| *w != "--").any(|w| w.contains(PLACE));
-    if let Some(program) = built(main).iter().find(|program| builds_differ && built(change).contains(program)) {
+    if let Some(program) = built[0].iter().find(|program| builds_differ && built[1].contains(program)) {
         return Err(no_answer(format!(
             "main and the change both ran {}, so one of them was not built. Give each its own target folder (--target-dir, CARGO_TARGET_DIR)",
             program.path.display()
         )));
     }
-    if main.program == Path::new("cargo") && main.programs.is_empty() {
-        return Ok("cargo didn't say which program it ran, so code that changed between the runs would go unnoticed\n".into());
+    // A script, or one program that both sides start, as a shell or `time`, starts others that nobody names.
+    let own = given[0] != given[1] && given.iter().all(|given| given.iter().all(|program| !program.script));
+    if !own && built.iter().any(|built| built.is_empty()) {
+        return Ok("can't tell which program ran: no more was seen than what the command names. If one build ran for both sides, or \
+                   the code changed between the runs, this comparison is wrong and doesn't say so\n"
+            .into());
     }
-    let same = hashes(&main.programs) == hashes(&change.programs) && main.programs.iter().any(|program| !program.script);
-    if same && builds_differ {
+    if builds_differ && hashes(&main.programs) == hashes(&change.programs) {
         return Ok("main and the change ran the same program, byte for byte: what changed is not in it\n".into());
     }
     Ok(String::new())
 }
 
-/// Which side goes first in a round: 0 for main. Neither always, nor in any rhythm that the machine's noise could
-/// have too, as main, change, change, main has one of 4 runs: the Thue-Morse sequence.
-fn first_in(round: usize) -> usize {
-    round.count_ones() as usize % 2
+/// Which side goes first in a round, 0 for main: chosen by chance for each. An order that is known has a rhythm,
+/// and noise with that rhythm would give one side the slow runs.
+fn first_by_chance() -> usize {
+    // Each `RandomState` has other keys, from the system's random numbers: the only ones the standard library has.
+    usize::from(RandomState::new().build_hasher().finish() % 2 == 1)
 }
 
 /// The metrics of a run: how long it took with `wall`, else the times it printed whose name has one of `only`.
@@ -284,7 +290,9 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
     if let [Some(main), Some(change)] = &directories
         && let Some(folders) = program::folders_apart([main, change])
     {
-        eprintln!("cargo builds both sides in one folder, where it mixes them up: each is built in its own folder below it, from nothing");
+        eprintln!(
+            "cargo builds both sides in one folder, where it mixes them up: it is told to build each in its own folder below that one, from nothing"
+        );
         for (side, folder) in sides.iter_mut().zip(folders) {
             side.environment = folder;
         }
@@ -292,10 +300,20 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
     let runner = Runner::new(directories[0].as_deref()).map_err(Failure::NoAnswer)?;
     let bench = Bench { options, stop: Stop::on_signals().map_err(Failure::NoAnswer)?, runner };
     let mut units = Units::default();
-    let notes = first_run(&bench, &mut sides, &mut units)?;
+    let mut notes = first_run(&bench, &mut sides, &mut units)?;
+    if bench.runner.as_ref().is_some_and(|runner| !runner.replaces) {
+        let here = std::env::current_dir().map_err(|e| no_answer(format!("can't tell the current directory: {e}")))?;
+        let mut files: Vec<PathBuf> =
+            directories.iter().flat_map(|directory| program::configured_runners(directory.as_ref().unwrap_or(&here))).collect();
+        files.dedup();
+        for file in files {
+            let _ = writeln!(notes, "{} names a runner for cargo: it was not used, so what cargo ran was timed without it", file.display());
+        }
+    }
     let mut loads = Vec::new();
     for round in 0..options.runs {
-        for side in [first_in(round), 1 - first_in(round)] {
+        let first = first_by_chance();
+        for side in [first, 1 - first] {
             let side = &mut sides[side];
             let load = machine::load().map_err(Failure::NoAnswer)?;
             let output = bench.once(side)?;
@@ -370,18 +388,6 @@ mod tests {
         assert_eq!(side.program, here.join("./bench.sh"));
         let failure = Side::new("change", "no/such/place", &words("cargo bench")).err().expect("no directory");
         assert!(failure.message().contains("no/such/place (--change) is not a directory"), "{}", failure.message());
-    }
-
-    /// Noise with a rhythm of 2 or 4 runs must meet both sides alike: main always first, or main, change, change,
-    /// main, gives one side the slow runs.
-    #[test]
-    fn no_side_has_a_fixed_place_in_a_rhythm() {
-        let main_at: Vec<usize> = (0..8).map(|round| 2 * round + first_in(round)).collect();
-        for rhythm in [2, 4, 8] {
-            for place in 0..rhythm {
-                assert_eq!(main_at.iter().filter(|&at| at % rhythm == place).count(), 8 / rhythm, "{rhythm} {main_at:?}");
-            }
-        }
     }
 
     #[test]

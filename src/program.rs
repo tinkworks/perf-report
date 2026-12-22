@@ -13,10 +13,10 @@ use std::process::{Command, ExitCode, Stdio};
 
 /// The first argument with which cargo starts this program as its runner.
 pub(crate) const AS_RUNNER: &str = "__ran";
-/// The file to note paths in.
-const NOTES: &str = "PERF_REPORT_NOTES";
-/// The runner that the variable named before.
-const NEXT: &str = "PERF_REPORT_NEXT_RUNNER";
+/// In the folder that the link to this program is in: where to note paths, and the runner that was set before. Files
+/// beside the link and not variables, so that a perf-report run by another one's cargo doesn't take the other's.
+const NOTES: &str = "ran";
+const NEXT: &str = "next";
 
 /// A program file as it was when it ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,28 +50,29 @@ impl Program {
     }
 }
 
-/// Notes the program that cargo wants to run, and becomes it. `args` are the program and its arguments.
-pub(crate) fn as_runner(args: &[OsString]) -> ExitCode {
-    let Some((program, rest)) = args.split_first() else {
+/// Notes the program that cargo wants to run, and becomes it. `link` is the path this was started by, and `args` are the
+/// program and its arguments.
+pub(crate) fn as_runner(link: &Path, args: &[OsString]) -> ExitCode {
+    let (Some((program, rest)), Some(folder)) = (args.split_first(), link.parent()) else {
         eprintln!("perf-report: {AS_RUNNER} is for cargo only");
         return ExitCode::from(2);
     };
-    if let Err(e) = note(Path::new(program)) {
+    if let Err(e) = note(Path::new(program), folder) {
         eprintln!("perf-report: can't note that cargo ran {}: {e}", program.display());
         return ExitCode::from(2);
     }
-    let next = std::env::var(NEXT).unwrap_or_default();
+    let next = fs::read_to_string(folder.join(NEXT)).unwrap_or_default();
     let mut words = next.split_whitespace().map(OsString::from).chain([program.clone()]).chain(rest.iter().cloned());
     let e = Command::new(words.next().expect("the program at least")).args(words).exec();
     eprintln!("perf-report: can't run {}: {e}", program.display());
     ExitCode::from(2)
 }
 
-fn note(program: &Path) -> std::io::Result<()> {
-    let notes = std::env::var_os(NOTES).ok_or_else(|| std::io::Error::other(format!("{NOTES} isn't set")))?;
+fn note(program: &Path, folder: &Path) -> std::io::Result<()> {
     let mut line = fs::canonicalize(program)?.into_os_string().into_encoded_bytes();
     line.push(b'\n');
-    OpenOptions::new().create(true).append(true).open(notes)?.write_all(&line)
+    // The file is there from the start: without it, this isn't a folder of perf-report.
+    OpenOptions::new().append(true).open(folder.join(NOTES))?.write_all(&line)
 }
 
 /// Asks cargo in `directory`, and gives nothing if there is no cargo or it has no answer.
@@ -87,7 +88,10 @@ fn cargo(directory: Option<&Path>, args: &[&str]) -> Option<String> {
 /// Listens to which programs cargo runs. Its folder is removed at the end.
 pub(crate) struct Runner {
     folder: PathBuf,
-    environment: Vec<(String, OsString)>,
+    /// The variable that names cargo's runner, and this program as its value.
+    variable: (String, OsString),
+    /// Whether the variable had a value before, which is then run as well.
+    pub(crate) replaces: bool,
 }
 
 impl Runner {
@@ -99,35 +103,34 @@ impl Runner {
         let folder = std::env::temp_dir().join(format!("perf-report-{}", std::process::id()));
         let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
         fs::create_dir(&folder).map_err(failed)?;
-        let mut runner = Self { folder: folder.clone(), environment: Vec::new() };
+        let mut runner = Self { folder: folder.clone(), variable: Default::default(), replaces: false };
+        File::create_new(folder.join(NOTES)).map_err(failed)?;
         // Cargo splits the variable at spaces, so the program's own path can't be in it.
         let link = folder.join("perf-report");
         symlink(std::env::current_exe().map_err(failed)?, &link).map_err(failed)?;
         let variable = format!("CARGO_TARGET_{}_RUNNER", host.trim().to_uppercase().replace(['-', '.'], "_"));
         if let Some(next) = std::env::var_os(&variable) {
-            runner.environment.push((NEXT.into(), next));
+            fs::write(folder.join(NEXT), next.as_encoded_bytes()).map_err(failed)?;
+            runner.replaces = true;
         }
         let mut value = link.into_os_string();
         value.push(format!(" {AS_RUNNER}"));
-        runner.environment.push((variable, value));
-        runner.environment.push((NOTES.into(), runner.notes().into_os_string()));
+        runner.variable = (variable, value);
         Ok(Some(runner))
     }
 
-    fn notes(&self) -> PathBuf {
-        self.folder.join("ran")
+    pub(crate) fn variable(&self) -> &(String, OsString) {
+        &self.variable
     }
 
-    pub(crate) fn environment(&self) -> &[(String, OsString)] {
-        &self.environment
-    }
-
-    /// The programs that cargo ran since the last call, in order.
+    /// The programs that cargo ran since the last call, in order. Those that are gone are left out: rustdoc builds each
+    /// doc test, runs it through the runner and deletes it.
     pub(crate) fn ran(&self) -> Result<Vec<Program>, String> {
-        let notes = self.notes();
-        let Ok(text) = fs::read_to_string(&notes) else { return Ok(Vec::new()) };
-        fs::remove_file(&notes).map_err(|e| format!("{}: {e}", notes.display()))?;
-        text.lines().map(|path| Program::read(Path::new(path))).collect()
+        let notes = self.folder.join(NOTES);
+        let failed = |e: std::io::Error| format!("{}: {e}", notes.display());
+        let text = fs::read_to_string(&notes).map_err(failed)?;
+        File::create(&notes).map_err(failed)?;
+        text.lines().map(Path::new).filter(|path| path.exists()).map(Program::read).collect()
     }
 }
 
@@ -135,6 +138,30 @@ impl Drop for Runner {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.folder);
     }
+}
+
+/// The files that configure cargo in `directory` and name a runner, for whatever target. The variable goes before them,
+/// so what they name isn't run.
+pub(crate) fn configured_runners(directory: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
+    let folders = directory.ancestors().map(|above| above.join(".cargo")).chain(home);
+    let mut files: Vec<PathBuf> = folders
+        .flat_map(|folder| ["config.toml", "config"].map(|name| folder.join(name)))
+        .filter(|file| fs::read_to_string(file).is_ok_and(|text| names_a_runner(&text)))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Whether a line of `config` sets a key `runner`, by itself, after a dot or in a table on one line.
+fn names_a_runner(config: &str) -> bool {
+    config.lines().map(|line| line.split('#').next().unwrap_or_default()).any(|line| {
+        line.match_indices("runner").any(|(at, word)| {
+            let key_ends = line[at + word.len()..].trim_start_matches(['"', '\'']).trim_start().starts_with('=');
+            key_ends && !line[..at].ends_with(|c: char| c.is_alphanumeric() || "_-".contains(c))
+        })
+    })
 }
 
 /// Where cargo builds in `directory`: its target folder, and the folder for what is in between, which can be another.
@@ -160,4 +187,23 @@ pub(crate) fn folders_apart(directories: [&Path; 2]) -> Option<[Vec<(String, OsS
         let folder = a[0].join("perf-report").join(format!("{:016x}", hasher.finish())).into_os_string();
         ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].map(|name| (name.to_string(), folder.clone())).to_vec()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runner_is_found_in_cargos_config() {
+        for config in [
+            "[target.aarch64-apple-darwin]\nrunner = \"wrap\"\n",
+            "[target]\n'cfg(unix)'.runner = ['wrap', '-x']",
+            "target.x86_64-unknown-linux-gnu = { linker = \"x\", runner=\"wrap\" }",
+        ] {
+            assert!(names_a_runner(config), "{config}");
+        }
+        for config in ["", "# runner = \"wrap\"", "[alias]\nrunners = \"x\"\ntest-runner = \"y\"\nr = \"run --bin runner\""] {
+            assert!(!names_a_runner(config), "{config}");
+        }
+    }
 }

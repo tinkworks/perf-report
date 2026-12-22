@@ -65,9 +65,9 @@ main's runs could be multiplied without the test, at 1 in 20, telling them from 
 or 3 and 5. It is for each metric alone, without Holm's correction, so with many metrics one can leave out 0% and
 still not be real. With ties it is wider than it need be.
 
-An earlier version took the interval of the differences and divided it by main's median, as if the median of a few runs
-were the true one. For a change that doubles a time, at 8 runs,
-it held the true change only 89% (normal) and 86% (skewed) of the time, in 1000 draws.
+An earlier version took the interval of the differences and divided it by main's median, as if the median of a few
+runs were the true one. For a change that doubles a time, at 8 runs, it held the true change only 89% (normal) and 86%
+(skewed) of the time, in 1000 draws.
 
 How often the interval has the true typical ratio in it, of 4000 draws for each kind of noise (normal, skewed):
 
@@ -106,12 +106,17 @@ is **can't tell**. "Faster" and "slower" are not touched, so the limit can't mak
 
 ## Runs in turn
 
-`run` takes main and the change in turn, so load and slow drift fall on both sides. Which goes first follows the
-Thue-Morse sequence (main, change, change, main, change, main, main, change): in 8 rounds each side is equally often
-at each place of a rhythm of 2, 4 or 8 runs. Main always first would give one side all the slow runs of a rhythm of 2,
-and main, change, change, main all those of one of 4. The rank test doesn't use the pairs. Noise that a round shares,
-as when the machine is busy for one of them, then makes the range wider than a test of the pairs would, and never
-makes a false change likelier. A paired test could find more on a busy machine; it isn't built.
+`run` takes main and the change in turn, so load and slow drift fall on both sides, and chance decides which goes
+first in each round. The rank test doesn't use the pairs. Noise that a round shares, as when the machine is busy for
+one of them, then makes the range wider than a test of the pairs would, and never makes a false change likelier. A
+paired test could find more on a busy machine; it isn't built.
+
+Noise with a rhythm of a few runs is worse: neighboring runs then differ in a fixed way, and not every deal of the
+runs is as likely as every other, which is what the test counts on. Any known order has a rhythm that gives one side
+all the slow runs, so the order is left to chance. In a simulation of equal builds whose speed swings by 15% either
+way, 1000 comparisons for each rhythm, that calls a change real in up to 14% with 8 runs of each and 10% with 20, for
+rhythms of 2 to 3.3 runs, and in 5% or less from 4 runs on. That is more than 1 in 20, so repeat a surprising answer.
+The numbers are from `cargo test --release rates -- --nocapture`.
 
 ## Many metrics: Holm's correction
 

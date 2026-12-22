@@ -48,8 +48,39 @@ impl Units {
     }
 }
 
-/// Longer units, which aren't read: `1m 10s` is two of them for one time.
+/// Longer units, which aren't read.
 const LONGER: [&str; 6] = ["minutes", "minute", "mins", "hours", "hour", "h"];
+/// Units of minutes that are also other words, as in `fib 20 min 3 ms`: a unit only with seconds after them.
+const MINUTES: [&str; 2] = ["min", "m"];
+const SECONDS: [&str; 5] = ["seconds", "second", "secs", "sec", "s"];
+
+/// How many bytes after a number belong to a time of more than one part, or of minutes or hours: `1m 10s`, `2 min 3 s`,
+/// `1:02.5 s`, `2 hours`. One part of it can't stand for the whole.
+fn longer_time(after: &str) -> Option<usize> {
+    let is_number = |c: char| c.is_ascii_digit() || c == '.';
+    let unit_of = |text: &str, units: &[&str]| {
+        let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        units.iter().find(|unit| text.strip_prefix(**unit).is_some_and(ends)).map(|unit| unit.len())
+    };
+    if after.strip_prefix(':').is_some_and(|rest| rest.starts_with(is_number)) {
+        let unit = after.trim_start_matches(|c| is_number(c) || c == ':').trim_start();
+        return unit_of(unit, &SECONDS).map(|length| after.len() - unit.len() + length);
+    }
+    let first = after.trim_start();
+    let word = unit_of(first, &LONGER);
+    let mut rest = &first[word.or_else(|| unit_of(first, &MINUTES))?..];
+    let mut is_time = word.is_some();
+    loop {
+        let number = rest.trim_start_matches([' ', ',']);
+        let unit = number.trim_start_matches(is_number).trim_start();
+        let units = [&LONGER[..], &MINUTES, &SECONDS].concat();
+        match unit_of(unit, &units) {
+            Some(length) if number.starts_with(is_number) => rest = &unit[length..],
+            _ => return is_time.then_some(after.len() - rest.len()),
+        }
+        is_time = true;
+    }
+}
 
 /// A time found in a line, and the bytes it takes.
 struct Found {
@@ -81,8 +112,8 @@ fn without_colors(line: &str) -> String {
     out
 }
 
-/// The times in `line`, and what looks like a time and can't be read. A time is digits, with commas and a fraction or not, then a unit of time. Not a part of a longer
-/// word or number, not a rate such as `3 s/MB` (but `ns/iter` and `ns/op` are times), and not a spread (`± 3 ms`).
+/// The times in `line`, and what looks like a time and can't be read. A time is digits, with commas
+/// and a fraction or not, then a unit of time. Not a part of a longer word or number, not a rate such as `3 s/MB` (but `ns/iter` and `ns/op` are times), and not a spread (`± 3 ms`).
 fn times_in(line: &str) -> (Vec<Found>, Vec<String>) {
     let (mut found, mut unread) = (Vec::new(), Vec::new());
     let mut at = 0;
@@ -92,20 +123,9 @@ fn times_in(line: &str) -> (Vec<Found>, Vec<String>) {
         let before = line[..start].trim_end_matches(' ');
         let glued = line[..start].ends_with(|c: char| c.is_alphanumeric() || "_-.+".contains(c));
         let rest = line[number..].trim_start();
-        let ends = |after: &str| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-        // `1m 10s` and `1m10s`: a part of a time can't stand for it.
-        let minutes = line[number..].strip_prefix('m').map(str::trim_start).filter(|after| {
-            let seconds = after.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-            seconds.len() < after.len() && seconds.strip_prefix('s').is_some_and(ends)
-        });
-        let longer = LONGER.iter().find(|unit| rest.strip_prefix(**unit).is_some_and(ends));
-        if !glued
-            && let Some(end) = minutes
-                .map(|after| after.find('s').map_or(line.len(), |s| line.len() - after.len() + s + 1))
-                .or(longer.map(|unit| line.len() - rest.len() + unit.len()))
-        {
-            unread.push(line[start..end].to_string());
-            at = end;
+        if !glued && let Some(length) = longer_time(&line[number..]) {
+            at = number + length;
+            unread.push(line[start..at].to_string());
             continue;
         }
         let Some(&(text, unit, power)) = UNITS.iter().find(|(text, ..)| {
@@ -157,8 +177,8 @@ pub(crate) fn times(output: &str) -> (Vec<Time>, Vec<String>) {
     let mut unread = Vec::new();
     let mut last_line = String::new();
     for line in output.lines().map(without_colors) {
-        // How long libtest took is not a benchmark's time.
-        if !line.trim_start().starts_with("test result:") {
+        // How long libtest and rustdoc took is not a benchmark's time.
+        if !["test result:", "all doctests ran in"].iter().any(|start| line.trim_start().starts_with(start)) {
             for (label, found) in named(&line, &last_line, &mut unread) {
                 let label = if label.is_empty() { "time".to_string() } else { label };
                 let mut unique = label.clone();
@@ -291,6 +311,7 @@ test tests::it_works ... ignored
 test tests::bench_add ... bench:       1,234.56 ns/iter (+/- 78.90)
 
 test result: ok. 0 passed; 0 failed; 1 ignored; 1 measured; 0 filtered out; finished in 2.31s
+all doctests ran in 0.30s; merged doctests compilation took 0.24s
 ";
         assert_eq!(read(output), pairs(&[("tests::bench_add", "1234.56 ns")]));
     }
@@ -312,14 +333,22 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 1 measured; 0 filtered out; fini
     fn a_time_that_cant_be_read_is_named_and_not_guessed() {
         assert_eq!(read("a: 1,234,567.5 ns"), pairs(&[("a", "1234567.5 ns")]));
         assert_eq!(read("a: 1.2 seconds, b 3 sec"), pairs(&[("a", "1.2 s"), ("a: b", "3 s")]));
-        for (line, unread) in
-            [("a: 1,5 ms", "1,5 ms"), ("a: 1m 10s", "1m 10s"), ("a: 1m10.5s, done", "1m10.5s"), ("a: 2 minutes", "2 minutes")]
-        {
+        for (line, unread) in [
+            ("a: 1,5 ms", "1,5 ms"),
+            ("a: 1m 10s", "1m 10s"),
+            ("a: 1m10.5s, done", "1m10.5s"),
+            ("a: 2 minutes", "2 minutes"),
+            ("took 2 min 3 s", "2 min 3 s"),
+            ("a: 2 minutes, 3 seconds", "2 minutes, 3 seconds"),
+            ("a: 1h 2m 3s", "1h 2m 3s"),
+            ("a: 1:02.5 s", "1:02.5 s"),
+        ] {
             assert_eq!(times(line), (Vec::new(), vec![unread.to_string()]), "{line}");
         }
         // A label that ends in a number, and minimum.
         assert_eq!(read("fib 20 min 3 ms"), pairs(&[("fib 20 min", "3 ms")]));
         assert_eq!(times("fib 20 min 3 ms").1, Vec::<String>::new());
+        assert_eq!(read("12:30:05 lex 3 ms, 5 m/s, 4 m"), pairs(&[("12:30: 05 lex", "3 ms")]));
     }
 
     #[test]

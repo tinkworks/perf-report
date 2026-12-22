@@ -304,15 +304,102 @@ fn code_that_changes_between_the_runs_stops_them_whatever_cargo_prints() {
 }
 
 #[test]
-fn run_changes_which_side_goes_first() {
+fn run_leaves_to_chance_which_side_goes_first() {
     let d = dir("order");
     let main = side(&d, "main", "parse: 10 ms\n");
     let change = side(&d, "change", "parse: 10 ms\n");
-    let out = run(&main, &change, &["--runs", "4", "--", "cat", "times.txt"]);
+    let out = run(&main, &change, &["--runs", "20", "--", "cat", "times.txt"]);
     let text = stderr(&out);
     let order: Vec<&str> =
         text.lines().filter_map(|l| l.strip_prefix("run ")?.split_once(", ")?.1.split_once(':')).map(|(side, _)| side).collect();
-    assert_eq!(order, ["main", "change", "change", "main", "change", "main", "main", "change"], "{text}");
+    assert_eq!(order.len(), 40, "{text}");
+    assert!(order.chunks(2).all(|round| round[0] != round[1]), "each side once in a round: {text}");
+    // By chance one side is first in all 20 rounds in one of 500,000 tests.
+    for side in ["main", "change"] {
+        assert!(order.chunks(2).any(|round| round[0] == side), "{side} is never first: {text}");
+    }
+}
+
+const CANT_TELL_WHICH: &str = "can't tell which program ran";
+
+/// From the second review of #19: a script that builds in a shared folder and starts the program itself ran main's
+/// for both, NO REAL DIFFERENCE, and nothing said so. perf-report can't see it, and says that.
+#[test]
+fn a_script_that_starts_what_it_built_is_said_to_be_unseen() {
+    let d = dir("unseen");
+    let script = "cargo build --offline -q --release --target-dir ../shared && exec ../shared/release/b\n";
+    // The change is older than main's build.
+    let sides = ["change", "main"].map(|name| {
+        let at = bench_crate(&d, name, "");
+        fs::create_dir_all(at.join("src")).expect("create src");
+        let ms = if name == "main" { 10 } else { 20 };
+        fs::write(at.join("src/main.rs"), format!("fn main() {{ println!(\"b: {ms} ms\"); }}")).expect("write main");
+        fs::write(at.join("bench.sh"), format!("#!/bin/sh\n{script}")).expect("write script");
+        at
+    });
+    for command in [&["sh", "bench.sh"][..], &["/bin/sh", "bench.sh"]] {
+        let out = run_cargo(&sides[1], &sides[0], None, command);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stdout(&out).contains(CANT_TELL_WHICH), "{command:?}: {}", stdout(&out));
+        assert!(!stdout(&out).contains("byte for byte"), "{command:?}: {}", stdout(&out));
+    }
+    // A script that leaves the start to cargo is seen, and so is a program by its path.
+    for at in &sides {
+        fs::write(at.join("bench.sh"), "cargo run --offline -q --release\n").expect("write script");
+    }
+    let out = run_cargo(&sides[1], &sides[0], None, &["sh", "bench.sh"]);
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
+    let out = run_cargo(&sides[1], &sides[0], None, &["{}/target/release/b"]);
+    assert!(stdout(&out).contains("b: SLOWER") && !stdout(&out).contains(CANT_TELL_WHICH), "{}{}", stdout(&out), stderr(&out));
+}
+
+/// Rustdoc runs each doc test through the runner and deletes it: `cargo test` had no answer.
+#[test]
+fn doc_tests_that_are_gone_after_the_run_dont_matter() {
+    let d = dir("doc_tests");
+    let sides = [10, 20].map(|ms| {
+        let at = bench_crate(&d, &format!("ms{ms}"), "fn main() {}");
+        let lib = format!("/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() {{}}\n#[test]\nfn t() {{ println!(\"\\nb: {ms} ms\"); }}\n");
+        fs::write(at.join("lib.rs"), lib).expect("write lib");
+        at
+    });
+    let out = run_cargo(&sides[0], &sides[1], None, &["cargo", "test", "--offline", "-q", "--", "--nocapture"]);
+    // `--nocapture` goes to the doc tests as well.
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b: SLOWER"), "{}", stdout(&out));
+}
+
+/// The inner one's runner was the outer one, which started itself again without end.
+#[test]
+fn perf_report_can_time_a_perf_report() {
+    let d = dir("nested");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    let change = bench_crate(&d, "change", "fn main() { println!(\"b: 20 ms\"); }");
+    let program = env!("CARGO_BIN_EXE_perf-report");
+    let out = Command::new(program)
+        .args(["run", "--wall", "--runs", "4", "--timeout", "60", "--main"])
+        .arg(&main)
+        .arg("--change")
+        .arg(&change)
+        .args(["--", program, "run", "--runs", "4", "--main", ".", "--change", "."])
+        .args(["--", "cargo", "bench", "--offline", "-q", "--bench", "b"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run perf-report");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains(CANT_TELL_WHICH), "the outer one sees the programs too: {}", stdout(&out));
+}
+
+#[test]
+fn a_runner_in_cargos_config_is_said_to_be_left_out() {
+    let d = dir("config_runner");
+    let main = bench_crate(&d, "main", "fn main() { println!(\"b: 10 ms\"); }");
+    fs::create_dir_all(main.join(".cargo")).expect("create .cargo");
+    fs::write(main.join(".cargo/config.toml"), "[target.'cfg(all())']\nrunner = \"false\"\n").expect("write config");
+    let out = run_cargo(&main, &main, None, &["cargo", "bench", "--offline", "-q", "--bench", "b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(text.matches("names a runner for cargo: it was not used").count(), 1, "{text}");
 }
 
 /// Waits until nothing runs with `id` as its process id, or fails.

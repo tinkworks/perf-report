@@ -10,7 +10,7 @@ mod run;
 mod stats;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -86,9 +86,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|first| first == program::AS_RUNNER) {
-        return program::as_runner(&args[1..]);
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|first| first == program::AS_RUNNER) {
+        return program::as_runner(Path::new(&args[0]), &args[2..]);
     }
     let result = match Cli::parse().command {
         Command::Compare { main, change, within } => {
