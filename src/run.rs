@@ -372,7 +372,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
         }
     }
     let [main, change] = sides;
-    let answer = compare::compare(main.runs, change.runs, Some(options.within))?;
+    let answer = compare::compare(main.runs, change.runs, Some(options.within), None)?;
     let mut text = answer.text;
     text.push_str(&about_load(&loads, machine.cpus, answer.hidden));
     text.push_str(&notes);

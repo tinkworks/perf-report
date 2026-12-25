@@ -13,7 +13,7 @@ pub(crate) const VERSION: u64 = 1;
 /// A report larger than this is not one a test wrote.
 pub(crate) const MAX_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_METRICS: usize = 256;
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 const MAX_UNIT: usize = 32;
 /// Units of time: a value in one of them can't be negative.
 const TIME_UNITS: [&str; 4] = ["ns", "us", "ms", "s"];
@@ -98,16 +98,11 @@ struct VersionOnly {
 impl Report {
     /// Reads and checks the report at `path`. The error says what is wrong with it.
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
-        Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+        read_bytes(path).and_then(|bytes| Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display())))
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(format!("larger than {MAX_BYTES} bytes, so not a report"));
-        }
+        check_size(bytes, "a report")?;
         let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
         if version.as_u64() != Some(VERSION) {
             return Err(format!("version {version} is unknown, only {VERSION} is read"));
@@ -153,6 +148,21 @@ impl Report {
     }
 }
 
+/// The bytes of the file at `path`, at most one more than [`MAX_BYTES`], for [`check_size`] to refuse.
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+pub(crate) fn check_size(bytes: &[u8], what: &str) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("larger than {MAX_BYTES} bytes, so not {what}"));
+    }
+    Ok(())
+}
+
 /// `text` with control characters written out, for a message that has a name from the file in it: an
 /// unknown field's name is whatever the file says, and must not move the cursor or recolour the
 /// terminal.
@@ -160,7 +170,7 @@ pub(crate) fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
-fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
+pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("{what} is empty"));
     }

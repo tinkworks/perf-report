@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "limits": [
+    { "name": "parse_large_file", "percent": 10 },
+    { "name": "frames_per_second", "percent": 5 }
+  ]
+}
