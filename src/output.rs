@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::child::Stop;
+
 /// The units read, what the report calls them, and the power of ten of a second.
 const UNITS: &[(&str, &str, i32)] = &[
     ("ps", "ps", -12),
@@ -174,22 +176,28 @@ fn name(text: &str) -> String {
 }
 
 /// Every time `output` prints, each under a name of its own: a name seen before gets ` #2`, ` #3`. With them, what
-/// looks like a time and isn't read.
-pub(crate) fn times(output: &str) -> (Vec<Time>, Vec<String>) {
+/// looks like a time and isn't read. An error if `stop` says so before the end.
+pub(crate) fn times(output: &str, stop: &Stop) -> Result<(Vec<Time>, Vec<String>), String> {
     let mut all = Vec::new();
     let mut taken = BTreeSet::new();
+    // The number to try next for each label: trying from 2 each time is quadratic when one repeats.
+    let mut next = BTreeMap::new();
     let mut unread = Vec::new();
     let mut last_line = String::new();
     for line in output.lines().map(without_colors) {
+        stop.check()?;
         // How long libtest and rustdoc took is not a benchmark's time.
         if !["test result:", "all doctests ran in"].iter().any(|start| line.trim_start().starts_with(start)) {
             for (label, found) in named(&line, &last_line, &mut unread) {
                 let label = if label.is_empty() { "time".to_string() } else { label };
                 let mut unique = label.clone();
-                let mut n = 2;
-                while !taken.insert(unique.clone()) {
-                    unique = format!("{label} #{n}");
-                    n += 1;
+                if !taken.insert(unique.clone()) {
+                    let n = next.entry(label.clone()).or_insert(2_usize);
+                    // More than once only when the output has a label such as `lex #2` itself.
+                    while !taken.insert(unique.clone()) {
+                        unique = format!("{label} #{n}");
+                        *n += 1;
+                    }
                 }
                 all.push(Time { name: unique, digits: found.digits, unit: found.unit, power: found.power });
             }
@@ -198,7 +206,7 @@ pub(crate) fn times(output: &str) -> (Vec<Time>, Vec<String>) {
             last_line = line;
         }
     }
-    (all, unread)
+    Ok((all, unread))
 }
 
 fn named(line: &str, last_line: &str, unread: &mut Vec<String>) -> Vec<(String, Found)> {
@@ -271,6 +279,10 @@ mod tests {
         for text in ["", "    Finished `bench` profile\n     Running b.rs", "Compiling the grammar", "\u{1b}["] {
             assert_eq!(compiled(text), None, "{text:?}");
         }
+    }
+
+    fn times(output: &str) -> (Vec<Time>, Vec<String>) {
+        super::times(output, &Stop::default()).expect("not told to stop")
     }
 
     fn read(output: &str) -> Vec<(String, String)> {
@@ -377,6 +389,27 @@ all doctests ran in 0.30s; merged doctests compilation took 0.24s
         assert_eq!(read("fib 20 min 3 ms"), pairs(&[("fib 20 min", "3 ms")]));
         assert_eq!(times("fib 20 min 3 ms").1, Vec::<String>::new());
         assert_eq!(read("12:30:05 lex 3 ms, 5 m/s, 4 m"), pairs(&[("12:30: 05 lex", "3 ms")]));
+    }
+
+    /// From #20: each repeat tried every number before its own, so 10,000 took 14 s and this many would take hours.
+    #[test]
+    fn a_label_that_repeats_is_numbered_without_trying_every_number_again() {
+        let count = 200_000;
+        let (all, _) = times(&"lex: 10 ms\n".repeat(count));
+        assert_eq!(all.len(), count);
+        assert_eq!([&all[0].name, &all[1].name, &all[count - 1].name], ["lex", "lex #2", "lex #200000"]);
+    }
+
+    #[test]
+    fn a_label_that_looks_like_a_numbered_one_keeps_names_apart() {
+        let names: Vec<String> = read("a #2: 1 ms\na: 2 ms\na: 3 ms\na #2: 4 ms\na: 5 ms").into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["a #2", "a", "a #3", "a #2 #2", "a #4"]);
+    }
+
+    #[test]
+    fn parsing_ends_when_told_to_stop() {
+        let error = super::times("lex: 10 ms\n", &Stop::told()).expect_err("told to stop");
+        assert!(error.contains("told to stop"), "{error}");
     }
 
     #[test]

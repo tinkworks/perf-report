@@ -19,6 +19,7 @@ const LOOK: Duration = Duration::from_millis(50);
 const LEFT_BEHIND: Duration = Duration::from_millis(250);
 
 /// Set once this process is told to stop, by a terminal, a build scheduler or `kill`.
+#[derive(Default)]
 pub(crate) struct Stop(Arc<AtomicBool>);
 
 impl Stop {
@@ -28,6 +29,18 @@ impl Stop {
             signal_hook::flag::register(signal, Arc::clone(&flag)).map_err(|e| format!("can't wait for signals: {e}"))?;
         }
         Ok(Self(flag))
+    }
+
+    /// An error once this process is told to stop. Whatever can take long asks this, as the signals no longer end the
+    /// process by themselves.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.0.load(Ordering::Relaxed) { Err("stopped, as perf-report was told to stop".into()) } else { Ok(()) }
+    }
+
+    /// One that was told to stop.
+    #[cfg(test)]
+    pub(crate) fn told() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
     }
 }
 
@@ -97,9 +110,9 @@ pub(crate) fn run(command: &mut Command, limit: Duration, stop: &Stop) -> Result
         if let (Some((status, took)), Some(stdout), Some(stderr)) = (exit, &mut stdout, &mut stderr) {
             return Ok(Finished { status, took, stdout: mem::take(stdout), stderr: mem::take(stderr) });
         }
-        if stop.0.load(Ordering::Relaxed) {
+        if let Err(stopped) = stop.check() {
             kill_group(leader);
-            return Err("stopped, as perf-report was told to stop".into());
+            return Err(stopped);
         }
         if Instant::now() >= last {
             kill_group(leader);
