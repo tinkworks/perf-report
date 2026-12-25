@@ -75,6 +75,34 @@ fn too_few_runs_exit_0_and_say_cant_tell() {
 }
 
 #[test]
+fn a_limit_that_is_crossed_exits_4() {
+    let d = dir("limits");
+    let main = runs(&d, "main", 4, &[100.0, 101.0, 99.0, 100.5, 99.5]);
+    let change = runs(&d, "change", 4, &[110.0, 111.0, 109.0, 110.5, 109.5]);
+    let limited = |limits: &str| {
+        let file = d.join("limits.json");
+        fs::write(&file, limits).expect("write limits");
+        let mut args = vec![Path::new("compare"), Path::new("--limits"), &file, Path::new("--main")];
+        args.extend(main.iter().map(PathBuf::as_path));
+        args.push(Path::new("--change"));
+        args.extend(change.iter().map(PathBuf::as_path));
+        perf_report(&args)
+    };
+    let out = limited(r#"{"version":1,"limits":[{"name":"parse","percent":5}]}"#);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(stdout(&out).contains("parse: SLOWER") && stdout(&out).contains("OVER ITS LIMIT"), "{}", stdout(&out));
+    let out = limited(r#"{"version":1,"limits":[{"name":"parse","percent":20}]}"#);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // A limit that checks nothing is not a pass.
+    for (limits, message) in [("{", "not a limits file"), (r#"{"version":1,"limits":[{"name":"lex","percent":5}]}"#, "checks nothing")] {
+        let out = limited(limits);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        assert!(stderr(&out).contains(message), "{}", stderr(&out));
+        assert_eq!(out.stdout, b"");
+    }
+}
+
+#[test]
 fn different_machines_exit_3() {
     let d = dir("machines");
     let out = compare(&runs(&d, "main", 4, &[1.0]), &runs(&d, "change", 8, &[1.0]));
