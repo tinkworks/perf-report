@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The only version of the format that exists.
 pub(crate) const VERSION: u64 = 1;
@@ -86,8 +86,14 @@ pub(crate) struct Metric {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Report {
     pub(crate) version: u64,
-    pub(crate) machine: Machine,
+    /// `None` only for another tool's file, which doesn't name it: a report without one is refused.
+    #[serde(deserialize_with = "named")]
+    pub(crate) machine: Option<Machine>,
     pub(crate) metrics: Vec<Metric>,
+}
+
+fn named<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Machine>, D::Error> {
+    Machine::deserialize(from).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -96,11 +102,6 @@ struct VersionOnly {
 }
 
 impl Report {
-    /// Reads and checks the report at `path`. The error says what is wrong with it.
-    pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        read_bytes(path).and_then(|bytes| Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display())))
-    }
-
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         check_size(bytes, "a report")?;
         let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
@@ -112,13 +113,14 @@ impl Report {
         Ok(report)
     }
 
-    fn check(&mut self) -> Result<(), String> {
-        let m = &self.machine;
-        for (field, text) in [("os", &m.os), ("arch", &m.arch), ("cpu", &m.cpu)] {
-            check_text(&format!("machine.{field}"), text, MAX_NAME)?;
-        }
-        if m.cpus == 0 {
-            return Err("machine.cpus is 0".into());
+    pub(crate) fn check(&mut self) -> Result<(), String> {
+        if let Some(m) = &self.machine {
+            for (field, text) in [("os", &m.os), ("arch", &m.arch), ("cpu", &m.cpu)] {
+                check_text(&format!("machine.{field}"), text, MAX_NAME)?;
+            }
+            if m.cpus == 0 {
+                return Err("machine.cpus is 0".into());
+            }
         }
         if self.metrics.is_empty() {
             return Err("no metrics: a report with nothing in it says nothing".into());
@@ -158,7 +160,7 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
 
 pub(crate) fn check_size(bytes: &[u8], what: &str) -> Result<(), String> {
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(format!("larger than {MAX_BYTES} bytes, so not {what}"));
+        return Err(format!("larger than the limit of 1 MiB ({MAX_BYTES} bytes), so not {what}"));
     }
     Ok(())
 }
@@ -205,7 +207,7 @@ mod tests {
     fn reads_the_documented_example() {
         let report = Report::parse(include_bytes!("../docs/example-report.json")).expect("example");
         assert_eq!(report.metrics.len(), 2);
-        assert_eq!(report.machine.cpus, 8);
+        assert_eq!(report.machine.expect("machine").cpus, 8);
     }
 
     #[test]
@@ -256,6 +258,8 @@ mod tests {
     fn refuses_missing_and_extra_fields() {
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4,"#, "")).contains("cpus"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4"#, r#""cpus":4,"gpu":1"#)).contains("gpu"));
+        assert!(err(&report(&metric("1", "ms")).replace(&format!(r#""machine":{MACHINE},"#), "")).contains("missing field `machine`"));
+        assert!(err(&report(&metric("1", "ms")).replace(MACHINE, "null")).contains("not a report"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""better":"lower""#, r#""better":"sideways""#)).contains("sideways"));
     }
 
@@ -293,7 +297,7 @@ mod tests {
 
     #[test]
     fn machines_differ_in_the_fields_of_a_kind_only() {
-        let a = Report::parse(report(&metric("1", "ms")).as_bytes()).expect("report").machine;
+        let a = Report::parse(report(&metric("1", "ms")).as_bytes()).expect("report").machine.expect("machine");
         let mut b = a.clone();
         b.label = Some("runner 7".into());
         assert_eq!(a.differences(&b), Vec::<String>::new());

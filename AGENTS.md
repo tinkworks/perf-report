@@ -40,6 +40,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 - `src/main.rs`: the command line. It must never exit with 0 without having done something.
 - `src/report.rs`: reads and checks a report. `docs/report.schema.json` says the same, and a test keeps them in step.
+- `src/import.rs`: tells which tool wrote a file, and reads hyperfine's and Criterion's as reports. The fixtures in
+  `tests/fixtures` are the tools' real output: never edit one, record it again.
 - `src/compare.rs`: `compare`: reads the sides, refuses mixed machines and units and one file twice, prints the verdicts. Exit codes are in the README.
 - `src/limits.rs`: reads a limits file, and says whether a verdict crosses a limit. The format is in the README.
 - `src/run.rs`: `run`: runs the command for both sides in turn, writes a report of each run, and gives them to `compare`.
@@ -55,8 +57,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Next
 
 From tinkworks/mek#466, in this order. Steps 1 to 4 are done: the report format (`docs/report.md`), `compare`
-(`docs/statistics.md`), the refusal of different kinds of machine, and a first `run` (README). `run` doesn't yet read
-report files that tests write, or hyperfine's and Criterion's own files (#14), or use the pairs of its runs.
+(`docs/statistics.md`), the refusal of different kinds of machine, and a first `run` (README). `compare` reads
+hyperfine's and Criterion's own files too. `run` doesn't yet read files that a benchmark writes, or use the pairs of its
+runs.
 
 5. Counts: allocations, and instructions where the machine allows reading them.
 6. Limits per metric are done (`compare --limits`, README). Then `bench()` in mek, which gives it a quiet machine of a fixed size, then
