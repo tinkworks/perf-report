@@ -128,6 +128,73 @@ fn one_file_given_twice_exits_2() {
     }
 }
 
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(path)
+}
+
+#[test]
+fn hyperfine_files_compare_as_they_are() {
+    for (version, runs) in [("1.21", 5), ("2.0", 6)] {
+        let file = |side: &str| [fixture(&format!("hyperfine-{version}/{side}.json"))];
+        let out = compare(&file("main"), &file("change"));
+        assert_eq!(out.status.code(), Some(0), "{version}: {}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains(&format!("{runs} runs of main, {runs} of the change, on a machine that the files don't name")), "{text}");
+        assert!(text.contains("sleep, short: SLOWER (s, lower is better): main 0.011"), "{text}");
+        assert!(text.contains("seq 100000: "), "{text}");
+    }
+}
+
+#[test]
+fn criterion_files_compare_as_they_are() {
+    let runs = |side: &str, file: &str| -> Vec<PathBuf> {
+        (1..=4).map(|i| fixture(&format!("criterion-0.8/sum/{side}-{i}/{file}.json"))).collect()
+    };
+    for file in ["estimates", "sample"] {
+        // A second benchmark is a second metric of the first run, not a fifth run.
+        let mut main = runs("main", file);
+        main.push(fixture(&format!("criterion-0.8/sort/reversed/1000/main-1/{file}.json")));
+        let out = compare(&main, &runs("change", file));
+        assert_eq!(out.status.code(), Some(0), "{file}: {}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("4 runs of main, 4 of the change"), "{text}");
+        assert!(text.contains("sum: SLOWER (ns, lower is better): main 521."), "{text}");
+        assert!(text.contains("sort/reversed/1000: NOT COMPARED, only in the reports of main (1 runs)"), "{text}");
+    }
+    // Both files of one run would count it twice.
+    let both = [runs("main", "estimates")[0].clone(), runs("main", "sample")[0].clone()];
+    let out = compare(&both, &runs("change", "sample"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("are of one run of Criterion"), "{}", stderr(&out));
+}
+
+#[test]
+fn files_of_other_tools_that_cant_be_compared_exit_2() {
+    let d = dir("foreign");
+    let write = |name: &str, text: &str| {
+        fs::write(d.join(name), text).expect("write");
+        d.join(name)
+    };
+    let hyperfine =
+        |name: &str, runs: usize| write(name, &format!(r#"{{"results":[{{"command":"a","times":[{}]}}]}}"#, vec!["1"; runs].join(",")));
+    let good = hyperfine("good.json", 4);
+    let estimates = fs::read_to_string(fixture("criterion-0.8/sum/main-1/estimates.json")).expect("fixture");
+    for (files, message) in [
+        (vec![write("other.json", r#"{"benchmark":"a","seconds":1}"#)], "a JSON object with the fields benchmark, seconds"),
+        (vec![hyperfine("many.json", 21)], "\"a\" has 21 runs, over the limit of 20"),
+        (vec![hyperfine("a.json", 15), hyperfine("b.json", 15)], "30 runs of main, at most 20"),
+        (vec![write("alone.json", &estimates)], "keep its folder whole"),
+        (runs(&d, "own", 4, &[1.0]), "files of two tools are not compared"),
+        (vec![fixture("criterion-0.8/sum/main-1/sample.json")], "files of two tools are not compared"),
+        (vec![write("large.json", &format!("{{\"results\":[{}]}}", " ".repeat(1 << 20)))], "larger than the limit of 1 MiB"),
+    ] {
+        let out = compare(&files, std::slice::from_ref(&good));
+        assert_eq!(out.status.code(), Some(2), "{message}: {}", stdout(&out));
+        assert!(stderr(&out).contains(message), "{message}: {}", stderr(&out));
+        assert_eq!(out.stdout, b"", "{message}");
+    }
+}
+
 #[test]
 fn an_unknown_field_is_written_out() {
     let d = dir("escape");

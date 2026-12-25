@@ -23,3 +23,20 @@ file that is missing, unreadable, not JSON or larger than 1 MiB; a negative valu
 one name with two units, or two directions of better, across the reports of a comparison.
 
 Two kinds of machine in one comparison are refused with exit code 3.
+
+## Files of other tools
+
+`compare` also reads these as they are. The limits of 1 MiB a file, 256 metrics and 20 runs hold for them too.
+
+| File | Metric | Run | Unit |
+| --- | --- | --- | --- |
+| hyperfine 1.x, `--export-json` | each command | each of its `times` | `s` |
+| hyperfine 2.0 (`schema_version` 2) | each command | each of its `measurements`: the value of `primary_metric` | `s`, `B` or `count` |
+| Criterion, `estimates.json` | `full_id` in the `benchmark.json` beside it | the file: `slope`, or `mean` without one | `ns` |
+| Criterion, `sample.json` | the same | the file: the same estimate, from its samples | `ns` |
+
+Lower is better for all of them. A `primary_metric` other than `time_wall_clock` is added to the metric's name. The first
+value of each metric makes the first run, the second one the second run, and so on. Unknown fields are ignored here, as the
+formats aren't perf-report's. Criterion's files don't say so when a benchmark measures something else than time.
+
+Any other file is refused with what it looks like and the formats that are read.

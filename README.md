@@ -109,7 +109,8 @@ perf-report compare --main main-1.json main-2.json ... --change change-1.json ch
 ```
 
 Each file is one run's [report](docs/report.md) ([schema](docs/report.schema.json)); give the runs of main and of the
-change, 20 of each at most. For each metric it prints the median and the spread (median absolute deviation) of each
+change, 20 of each at most, in at most 20 files. [hyperfine's and Criterion's own files](#hyperfine-and-criterion) are
+read as well. For each metric it prints the median and the spread (median absolute deviation) of each
 side, how much more a run of the change typically is than a run of main in percent (the median of every pair's ratio),
 the 95% confidence interval of that ([how often it holds](docs/statistics.md#the-range)), and a verdict:
 
@@ -131,6 +132,28 @@ count as two.
 
 The rule, the options it was chosen from, and how many runs each needs are in [docs/statistics.md](docs/statistics.md).
 The answer doesn't depend on the order of the files, the machine or a random seed.
+
+### hyperfine and Criterion
+
+```bash
+hyperfine --runs 10 --command-name tool --export-json main.json ../before/target/release/tool     # and change.json
+perf-report compare --main main.json --change change.json
+
+cargo bench --bench parse -- --save-baseline main-1     # then main-2, ..., and change-1, ... with the change
+perf-report compare --main target/criterion/*/main-*/estimates.json --change target/criterion/*/change-*/estimates.json
+```
+
+- **hyperfine's `--export-json`**, of 1.x and 2.0: each command is a metric in seconds, and each of its runs a run. Give
+  it `--runs`: over 20 are refused. A command is named by its text, so give both sides one `--command-name`. A file of
+  2.0 made with another first metric in `--metrics` is compared by that one.
+- **Criterion's `estimates.json` or `sample.json`**: a benchmark is a metric in nanoseconds, and each file one run of it,
+  with the time that Criterion prints in the middle. Its samples aren't runs: they come from one process and share its
+  luck. The name is in the `benchmark.json` beside it, so keep that folder whole. A group's benchmarks are in folders
+  one level further down.
+
+These files don't name the machine's kind, so perf-report can't refuse two kinds, and says so. Files of two tools are not
+compared with each other. When all of main's runs come before the change's, a machine that got busier in between looks
+like a slower change: in the test fixtures the same `seq 100000` is SLOWER for that reason. `run` takes the two in turn.
 
 ### How often it is wrong
 
@@ -185,7 +208,7 @@ cargo build --release
 | Code | Means |
 | --- | --- |
 | 0 | `compare` or `run` compared. Read the verdicts: "can't tell" and "not compared" are still 0 |
-| 2 | No answer: a report is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), too large, or there are too many or none of them; one file is named twice; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; a run of `run` failed, took too long, printed no time, or printed other names or ran another program than the first; both sides ran one program where they should differ; its runs are too few to decide; or the command line is wrong |
+| 2 | No answer: a file is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), of a format that isn't read, or too large; there are too many runs or none; one file or one run of Criterion is named twice; the files are of two tools; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; a run of `run` failed, took too long, printed no time, or printed other names or ran another program than the first; both sides ran one program where they should differ; its runs are too few to decide; or the command line is wrong |
 | 3 | The runs are from different kinds of machine (`os`, `arch`, `cpu`, `cpus`, `memory_gib` make a kind) |
 
 ## License

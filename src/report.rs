@@ -6,14 +6,14 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The only version of the format that exists.
 pub(crate) const VERSION: u64 = 1;
 /// A report larger than this is not one a test wrote.
 pub(crate) const MAX_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_METRICS: usize = 256;
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 const MAX_UNIT: usize = 32;
 /// Units of time: a value in one of them can't be negative.
 const TIME_UNITS: [&str; 4] = ["ns", "us", "ms", "s"];
@@ -86,8 +86,27 @@ pub(crate) struct Metric {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Report {
     pub(crate) version: u64,
-    pub(crate) machine: Machine,
+    /// `None` only for another tool's file, which doesn't name it: a report without one is refused.
+    #[serde(deserialize_with = "named")]
+    pub(crate) machine: Option<Machine>,
     pub(crate) metrics: Vec<Metric>,
+}
+
+fn named<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Machine>, D::Error> {
+    Machine::deserialize(from).map(Some)
+}
+
+/// The content of the file at `path`, if it isn't too large.
+pub(crate) fn bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
+    check_size(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+fn check_size(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_BYTES { Err(format!("larger than the limit of 1 MiB ({MAX_BYTES} bytes)")) } else { Ok(()) }
 }
 
 #[derive(Deserialize)]
@@ -96,18 +115,8 @@ struct VersionOnly {
 }
 
 impl Report {
-    /// Reads and checks the report at `path`. The error says what is wrong with it.
-    pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
-        Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-    }
-
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(format!("larger than {MAX_BYTES} bytes, so not a report"));
-        }
+        check_size(bytes)?;
         let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
         if version.as_u64() != Some(VERSION) {
             return Err(format!("version {version} is unknown, only {VERSION} is read"));
@@ -117,13 +126,14 @@ impl Report {
         Ok(report)
     }
 
-    fn check(&mut self) -> Result<(), String> {
-        let m = &self.machine;
-        for (field, text) in [("os", &m.os), ("arch", &m.arch), ("cpu", &m.cpu)] {
-            check_text(&format!("machine.{field}"), text, MAX_NAME)?;
-        }
-        if m.cpus == 0 {
-            return Err("machine.cpus is 0".into());
+    pub(crate) fn check(&mut self) -> Result<(), String> {
+        if let Some(m) = &self.machine {
+            for (field, text) in [("os", &m.os), ("arch", &m.arch), ("cpu", &m.cpu)] {
+                check_text(&format!("machine.{field}"), text, MAX_NAME)?;
+            }
+            if m.cpus == 0 {
+                return Err("machine.cpus is 0".into());
+            }
         }
         if self.metrics.is_empty() {
             return Err("no metrics: a report with nothing in it says nothing".into());
@@ -160,7 +170,7 @@ pub(crate) fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
-fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
+pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("{what} is empty"));
     }
@@ -195,7 +205,7 @@ mod tests {
     fn reads_the_documented_example() {
         let report = Report::parse(include_bytes!("../docs/example-report.json")).expect("example");
         assert_eq!(report.metrics.len(), 2);
-        assert_eq!(report.machine.cpus, 8);
+        assert_eq!(report.machine.expect("machine").cpus, 8);
     }
 
     #[test]
@@ -246,6 +256,8 @@ mod tests {
     fn refuses_missing_and_extra_fields() {
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4,"#, "")).contains("cpus"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""cpus":4"#, r#""cpus":4,"gpu":1"#)).contains("gpu"));
+        assert!(err(&report(&metric("1", "ms")).replace(&format!(r#""machine":{MACHINE},"#), "")).contains("missing field `machine`"));
+        assert!(err(&report(&metric("1", "ms")).replace(MACHINE, "null")).contains("not a report"));
         assert!(err(&report(&metric("1", "ms")).replace(r#""better":"lower""#, r#""better":"sideways""#)).contains("sideways"));
     }
 
@@ -283,7 +295,7 @@ mod tests {
 
     #[test]
     fn machines_differ_in_the_fields_of_a_kind_only() {
-        let a = Report::parse(report(&metric("1", "ms")).as_bytes()).expect("report").machine;
+        let a = Report::parse(report(&metric("1", "ms")).as_bytes()).expect("report").machine.expect("machine");
         let mut b = a.clone();
         b.label = Some("runner 7".into());
         assert_eq!(a.differences(&b), Vec::<String>::new());

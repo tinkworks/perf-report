@@ -2,6 +2,7 @@
 
 mod child;
 mod compare;
+mod import;
 mod machine;
 mod output;
 mod program;
@@ -27,14 +28,14 @@ struct Cli {
 enum Command {
     /// Compare several runs of a change with several of main.
     ///
-    /// Each run is a report file. Exit code 0: compared. 2: no answer, because a report is missing,
-    /// broken or too large, or there is nothing to compare. 3: the runs are from different kinds
+    /// Each file is a run's report, hyperfine's --export-json, or an estimates.json or sample.json of Criterion.
+    /// Exit code 0: compared. 2: no answer, because a file is missing, broken, too large or of another format, or there is nothing to compare. 3: the runs are from different kinds
     /// of machine.
     Compare {
-        /// Reports of runs of main.
+        /// Files of runs of main.
         #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
         main: Vec<PathBuf>,
-        /// Reports of runs of the change.
+        /// Files of runs of the change.
         #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
         change: Vec<PathBuf>,
         /// Say "can't tell" instead of "no real difference" when the noise could hide a change of more than this.

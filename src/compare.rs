@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
 
+use crate::import::{self, Format};
 use crate::report::{Better, Machine, Report};
 use crate::stats::{self, Decision, MAX_RUNS, More, Range, Samples, Verdict};
 
@@ -38,17 +39,81 @@ struct Side {
     runs: Vec<Run>,
 }
 
-/// Reads the reports of main and of the change. How many there are, and that no file is named twice,
+/// Reads the runs of main and of the change. How many files there are, and that none is named twice,
 /// is checked before any is read, so that a long list is not read.
 pub(crate) fn read_runs(main: &[PathBuf], change: &[PathBuf]) -> Result<(Vec<Run>, Vec<Run>), Failure> {
-    check_count("main", main.len())?;
-    check_count("the change", change.len())?;
+    check_count("files", "main", main.len())?;
+    check_count("files", "the change", change.len())?;
     check_distinct(main, change)?;
-    Ok((read_side(main)?, read_side(change)?))
+    let (main, change) = (read_side(main)?, read_side(change)?);
+    let format = check_one_tool(&main, &change)?;
+    Ok((into_runs(format, main), into_runs(format, change)))
 }
 
-fn read_side(paths: &[PathBuf]) -> Result<Vec<Run>, Failure> {
-    paths.iter().map(|path| Report::read(path).map(|r| (path.clone(), r))).collect::<Result<_, _>>().map_err(Failure::NoAnswer)
+/// A file, the tool that wrote it, and the runs in it.
+struct Input {
+    path: PathBuf,
+    format: Format,
+    reports: Vec<Report>,
+}
+
+fn read_side(paths: &[PathBuf]) -> Result<Vec<Input>, Failure> {
+    paths
+        .iter()
+        .map(|path| import::read(path).map(|(format, reports)| Input { path: path.clone(), format, reports }))
+        .collect::<Result<_, _>>()
+        .map_err(Failure::NoAnswer)
+}
+
+/// Files of two tools don't measure the same thing, and only perf-report's own name the machine. Criterion writes the
+/// numbers of one run into two files that are both read: given both, one run would count as two.
+fn check_one_tool(main: &[Input], change: &[Input]) -> Result<Format, Failure> {
+    let first = &main[0];
+    let mut folders: BTreeMap<PathBuf, &PathBuf> = BTreeMap::new();
+    for Input { path, format, .. } in main.iter().chain(change) {
+        if *format != first.format {
+            return Err(Failure::NoAnswer(format!(
+                "{} is {} and {} is {}: files of two tools are not compared",
+                first.path.display(),
+                first.format.as_str(),
+                path.display(),
+                format.as_str(),
+            )));
+        }
+        if *format == Format::Criterion {
+            let folder = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()).with_file_name("");
+            if let Some(earlier) = folders.insert(folder, path) {
+                return Err(Failure::NoAnswer(format!(
+                    "{} and {} are of one run of Criterion, which would count as two: give one of them",
+                    earlier.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(first.format)
+}
+
+/// Each report of perf-report's own is a run. Other tools write the metrics of a run into several files, as Criterion
+/// does for each benchmark: there the first value of every metric makes the first run, and so on.
+fn into_runs(format: Format, files: Vec<Input>) -> Vec<Run> {
+    let reports = files.into_iter().flat_map(|Input { path, reports, .. }| reports.into_iter().map(move |report| (path.clone(), report)));
+    if format == Format::Own {
+        return reports.collect();
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (path, report) in reports {
+        for metric in report.metrics {
+            let nth = seen.entry(metric.name.clone()).or_default();
+            if *nth == runs.len() {
+                runs.push((path.clone(), Report { version: report.version, machine: None, metrics: Vec::new() }));
+            }
+            runs[*nth].1.metrics.push(metric);
+            *nth += 1;
+        }
+    }
+    runs
 }
 
 /// One file given twice, on either side or both, would count as two runs. The same file by two
@@ -65,12 +130,12 @@ fn check_distinct(main: &[PathBuf], change: &[PathBuf]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_count(name: &str, count: usize) -> Result<(), Failure> {
+fn check_count(what: &str, name: &str, count: usize) -> Result<(), Failure> {
     if count == 0 {
         return Err(Failure::NoAnswer(format!("no report of {name}: nothing to compare")));
     }
     if count > MAX_RUNS {
-        return Err(Failure::NoAnswer(format!("{count} reports of {name}, at most {MAX_RUNS}")));
+        return Err(Failure::NoAnswer(format!("{count} {what} of {name}, at most {MAX_RUNS}")));
     }
     Ok(())
 }
@@ -83,11 +148,13 @@ struct Series {
     change: Vec<f64>,
 }
 
-fn check_one_kind(main: &Side, change: &Side) -> Result<Machine, Failure> {
+/// The machine of all the runs, or `None` when none of them names it. [`read_runs`] refuses a mix of the two.
+fn check_one_kind(main: &Side, change: &Side) -> Result<Option<Machine>, Failure> {
     let first = &main.runs[0];
     for side in [main, change] {
         for (path, report) in &side.runs {
-            let differences = first.1.machine.differences(&report.machine);
+            let (Some(one), Some(other)) = (&first.1.machine, &report.machine) else { continue };
+            let differences = one.differences(other);
             if !differences.is_empty() {
                 return Err(Failure::OtherMachine(format!(
                     "{} (main) and {} ({}) were not taken on one kind of machine: they differ in {}. \
@@ -142,8 +209,8 @@ pub(crate) struct Answer {
 /// Compares the runs. With `within`, a metric is only "no real difference" when
 /// its interval shows that it moved by at most that percentage; when the noise could hide more, it is "can't tell".
 pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> Result<Answer, Failure> {
-    check_count("main", main.len())?;
-    check_count("the change", change.len())?;
+    check_count("runs", "main", main.len())?;
+    check_count("runs", "the change", change.len())?;
     let main = Side { name: "main", runs: main };
     let change = Side { name: "the change", runs: change };
     let machine = check_one_kind(&main, &change)?;
@@ -159,7 +226,11 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
     })?;
 
     let mut out = String::new();
-    let _ = writeln!(out, "{} runs of main, {} of the change, on {}", main.runs.len(), change.runs.len(), machine.describe());
+    let on = machine.map_or_else(
+        || "on a machine that the files don't name: make sure that it was one kind for all".to_string(),
+        |machine| format!("on {}", machine.describe()),
+    );
+    let _ = writeln!(out, "{} runs of main, {} of the change, {on}", main.runs.len(), change.runs.len());
     let _ = writeln!(out, "median ±spread (median absolute deviation) of the runs; faster and slower mean better and worse");
     let _ = writeln!(out, "the percentage is how much more a run of the change typically is than a run of main (the median of every pair)");
     let _ = writeln!(out, "in brackets, its 95% confidence interval, for each metric alone");

@@ -359,7 +359,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
                 label: Some(format!("run {} of {}, 1-minute load {load:.2} before it", loads.len() + 1, 2 * options.runs)),
                 ..machine.clone()
             };
-            let report = Report { version: VERSION, machine, metrics };
+            let report = Report { version: VERSION, machine: Some(machine), metrics };
             let run = keep(&report, &format!("{}-{:02}.json", side.name, round + 1), options.out.as_deref()).map_err(in_run)?;
             side.runs.push(run);
             loads.push(load);
