@@ -96,19 +96,6 @@ fn named<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Machine>, D::Error
     Machine::deserialize(from).map(Some)
 }
 
-/// The content of the file at `path`, if it isn't too large.
-pub(crate) fn bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
-    check_size(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(bytes)
-}
-
-fn check_size(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_BYTES { Err(format!("larger than the limit of 1 MiB ({MAX_BYTES} bytes)")) } else { Ok(()) }
-}
-
 #[derive(Deserialize)]
 struct VersionOnly {
     version: serde_json::Value,
@@ -116,7 +103,7 @@ struct VersionOnly {
 
 impl Report {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
-        check_size(bytes)?;
+        check_size(bytes, "a report")?;
         let VersionOnly { version } = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}", plain(&e.to_string())))?;
         if version.as_u64() != Some(VERSION) {
             return Err(format!("version {version} is unknown, only {VERSION} is read"));
@@ -161,6 +148,21 @@ impl Report {
         }
         Ok(())
     }
+}
+
+/// The bytes of the file at `path`, at most one more than [`MAX_BYTES`], for [`check_size`] to refuse.
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: can't open: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: can't read: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+pub(crate) fn check_size(bytes: &[u8], what: &str) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("larger than the limit of 1 MiB ({MAX_BYTES} bytes), so not {what}"));
+    }
+    Ok(())
 }
 
 /// `text` with control characters written out, for a message that has a name from the file in it: an

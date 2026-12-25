@@ -201,12 +201,12 @@ fn first_by_chance() -> usize {
 }
 
 /// The metrics of a run: how long it took with `wall`, else the times it printed whose name has one of `only`.
-fn metrics(output: &Output, options: &Options, units: &mut Units) -> Result<Vec<Metric>, String> {
+fn metrics(output: &Output, options: &Options, units: &mut Units, stop: &Stop) -> Result<Vec<Metric>, String> {
     let better = Better::Lower;
     if options.wall {
         return Ok(vec![Metric { name: WALL.into(), value: output.took.as_secs_f64() * 1e3, unit: "ms".into(), better }]);
     }
-    let (times, unread) = output::times(&output.stdout);
+    let (times, unread) = output::times(&output.stdout, stop)?;
     if times.is_empty() {
         let unread = if unread.is_empty() { String::new() } else { format!(". Not read: {}", plain(&unread.join("; "))) };
         return Err(format!(
@@ -218,10 +218,11 @@ fn metrics(output: &Output, options: &Options, units: &mut Units) -> Result<Vec<
         .iter()
         .filter(|time| wanted(&time.name))
         .map(|time| {
+            stop.check()?;
             let (value, unit) = units.convert(time);
-            Metric { name: time.name.clone(), value, unit: unit.into(), better }
+            Ok(Metric { name: time.name.clone(), value, unit: unit.into(), better })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     if found.is_empty() {
         let names: Vec<String> = times.iter().map(|time| plain(&time.name)).collect();
         return Err(format!("prints no time whose name has {:?} in it. It prints:\n{}", options.only, names.join("\n")));
@@ -270,7 +271,7 @@ fn first_run(bench: &Bench, sides: &mut [Side; 2], units: &mut Units) -> Result<
     for side in sides.iter_mut() {
         let output = bench.once(side)?;
         eprintln!("first run of {}, not counted: {:.1} s", side.name, output.took.as_secs_f64());
-        side.names = names(&metrics(&output, options, units).map_err(|e| no_answer(format!("{} {e}", side.name)))?);
+        side.names = names(&metrics(&output, options, units, &bench.stop).map_err(|e| no_answer(format!("{} {e}", side.name)))?);
         side.programs = output.programs;
         took += output.took;
         printed.push(output.stdout);
@@ -298,7 +299,12 @@ fn first_run(bench: &Bench, sides: &mut [Side; 2], units: &mut Units) -> Result<
     if options.wall && printed[0] != printed[1] {
         notes.push_str("main and the change print different output: check that both are right, a faster wrong answer doesn't count\n");
     }
-    let mut unread: Vec<String> = if options.wall { Vec::new() } else { printed.iter().flat_map(|text| output::times(text).1).collect() };
+    let mut unread = Vec::new();
+    if !options.wall {
+        for text in &printed {
+            unread.extend(output::times(text, &bench.stop).map_err(Failure::NoAnswer)?.1);
+        }
+    }
     unread.dedup();
     if !unread.is_empty() {
         let _ = writeln!(notes, "not read as times, so not compared: {}", plain(&unread.join("; ")));
@@ -347,7 +353,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
             eprintln!("run {} of {}, {}: {:.1} s, load {load:.1}", round + 1, options.runs, side.name, output.took.as_secs_f64());
             same_build(side, &output, round + 1)?;
             let in_run = |e: String| no_answer(format!("{}, run {}: {e}", side.name, round + 1));
-            let metrics = metrics(&output, options, &mut units).map_err(in_run)?;
+            let metrics = metrics(&output, options, &mut units, &bench.stop).map_err(in_run)?;
             let now = names(&metrics);
             if now != side.names {
                 return Err(in_run(format!(
@@ -366,7 +372,7 @@ pub(crate) fn run(options: &Options) -> Result<String, Failure> {
         }
     }
     let [main, change] = sides;
-    let answer = compare::compare(main.runs, change.runs, Some(options.within))?;
+    let answer = compare::compare(main.runs, change.runs, Some(options.within), None)?;
     let mut text = answer.text;
     text.push_str(&about_load(&loads, machine.cpus, answer.hidden));
     text.push_str(&notes);

@@ -43,6 +43,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/import.rs`: tells which tool wrote a file, and reads hyperfine's and Criterion's as reports. The fixtures in
   `tests/fixtures` are the tools' real output: never edit one, record it again.
 - `src/compare.rs`: `compare`: reads the sides, refuses mixed machines and units and one file twice, prints the verdicts. Exit codes are in the README.
+- `src/limits.rs`: reads a limits file, and says whether a verdict crosses a limit. The format is in the README.
 - `src/run.rs`: `run`: runs the command for both sides in turn, writes a report of each run, and gives them to `compare`.
 - `src/child.rs`: runs a command in a process group of its own, with a time limit, and stops the group.
 - `src/program.rs`: which program cargo ran (perf-report is its runner), and a target folder for each side.
@@ -61,5 +62,5 @@ hyperfine's and Criterion's own files too. `run` doesn't yet read files that a b
 runs.
 
 5. Counts: allocations, and instructions where the machine allows reading them.
-6. Limits per metric, off by default. Then `bench()` in mek, which gives it a quiet machine of a fixed size, then
+6. Limits per metric are done (`compare --limits`, README). Then `bench()` in mek, which gives it a quiet machine of a fixed size, then
    releases.

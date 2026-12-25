@@ -104,6 +104,11 @@ must be shown and not only left standing: both ends of the range must be within 
 values that aren't all over 0). If they aren't, a change of more than that may be hidden in the noise, and the answer
 is **can't tell**. "Faster" and "slower" are not touched, so the limit can't make noise a change.
 
+**A limit per metric** (`compare --limits`) comes after the verdict and changes none: only a metric that is **slower**
+can cross its limit. What is held against it is the percentage that is printed, rounded to `f64`, with an allowance for
+that rounding, so that 100 to 110 is not over a limit of 10%. It is the typical difference and not the near end of the
+range: a true change just under the limit can be measured over it.
+
 ## Runs in turn
 
 `run` takes main and the change in turn, so load and slow drift fall on both sides, and chance decides which goes

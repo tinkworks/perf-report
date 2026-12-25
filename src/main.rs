@@ -3,6 +3,7 @@
 mod child;
 mod compare;
 mod import;
+mod limits;
 mod machine;
 mod output;
 mod program;
@@ -17,6 +18,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::compare::Failure;
+use crate::limits::Limits;
+
 #[derive(Parser)]
 #[command(name = "perf-report", version, about)]
 struct Cli {
@@ -29,8 +33,9 @@ enum Command {
     /// Compare several runs of a change with several of main.
     ///
     /// Each file is a run's report, hyperfine's --export-json, or an estimates.json or sample.json of Criterion.
-    /// Exit code 0: compared. 2: no answer, because a file is missing, broken, too large or of another format, or there is nothing to compare. 3: the runs are from different kinds
-    /// of machine.
+    /// Exit code 0: compared. 2: no answer, because a file is missing, broken, too large or of another format,
+    /// or there is nothing to compare. 3: the runs are from different kinds of machine. 4: a metric crossed its
+    /// limit (--limits).
     Compare {
         /// Files of runs of main.
         #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
@@ -41,6 +46,9 @@ enum Command {
         /// Say "can't tell" instead of "no real difference" when the noise could hide a change of more than this.
         #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
         within: Option<u8>,
+        /// Fail with exit code 4 when a metric is slower by more than this file allows.
+        #[arg(long, value_name = "FILE")]
+        limits: Option<PathBuf>,
     },
     /// Run a benchmark on main and on the change in turn, and compare the times it prints.
     ///
@@ -86,24 +94,31 @@ enum Command {
     },
 }
 
+/// The report to print and the exit code.
+fn compare_files(main: &[PathBuf], change: &[PathBuf], within: Option<u8>, limits: Option<&Path>) -> Result<(String, u8), Failure> {
+    let limits = limits.map(Limits::read).transpose().map_err(Failure::NoAnswer)?;
+    let (main, change) = compare::read_runs(main, change)?;
+    let answer = compare::compare(main, change, within, limits.as_ref())?;
+    let code = answer.code();
+    Ok((answer.text, code))
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|first| first == program::AS_RUNNER) {
         return program::as_runner(Path::new(&args[0]), &args[2..]);
     }
     let result = match Cli::parse().command {
-        Command::Compare { main, change, within } => {
-            compare::read_runs(&main, &change).and_then(|(main, change)| compare::compare(main, change, within)).map(|answer| answer.text)
-        }
+        Command::Compare { main, change, within, limits } => compare_files(&main, &change, within, limits.as_deref()),
         Command::Run { main, change, runs, only, wall, exit, within, timeout, out, command } => {
             let timeout = Duration::from_secs(timeout);
-            run::run(&run::Options { main, change, runs, only, wall, exit, within, timeout, out, command })
+            run::run(&run::Options { main, change, runs, only, wall, exit, within, timeout, out, command }).map(|text| (text, 0))
         }
     };
     match result {
-        Ok(report) => {
+        Ok((report, code)) => {
             print!("{report}");
-            ExitCode::SUCCESS
+            ExitCode::from(code)
         }
         Err(failure) => {
             eprintln!("perf-report: {}", failure.message());

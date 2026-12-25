@@ -38,11 +38,12 @@ impl Format {
 
 /// Reads and checks the file at `path`: one report for each run in it.
 pub(crate) fn read(path: &Path) -> Result<(Format, Vec<Report>), String> {
-    parse(&report::bytes(path)?, || criterion_name(path)).map_err(|e| format!("{}: {e}", path.display()))
+    parse(&report::read_bytes(path)?, || criterion_name(path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `name` finds the name of the benchmark, which Criterion's files of numbers don't have in them.
 fn parse(bytes: &[u8], name: impl FnOnce() -> Result<String, String>) -> Result<(Format, Vec<Report>), String> {
+    report::check_size(bytes, "a file of runs")?;
     let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a report: {}. {READS}", plain(&e.to_string())))?;
     let has = |key: &str| value.get(key).is_some();
     // Two of the three: a report with one field missing is told which.
@@ -214,7 +215,8 @@ fn criterion_name(path: &Path) -> Result<String, String> {
     }
     let beside = path.with_file_name("benchmark.json");
     let hint = "Criterion's numbers have their benchmark's name in the benchmark.json beside them, so keep its folder whole";
-    let bytes = report::bytes(&beside).map_err(|e| format!("{hint}: {e}"))?;
+    let bytes = report::read_bytes(&beside).map_err(|e| format!("{hint}: {e}"))?;
+    report::check_size(&bytes, "Criterion's benchmark.json").map_err(|e| format!("{hint}: {}: {e}", beside.display()))?;
     let id: Id = serde_json::from_slice(&bytes).map_err(|e| format!("{hint}: {}: {}", beside.display(), plain(&e.to_string())))?;
     Ok(id.full_id)
 }

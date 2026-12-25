@@ -2,8 +2,8 @@
 
 Compares a change's performance numbers with main's, and says which differences are real.
 
-**Status:** `run` times two builds in turn and `compare` works on report files. Counts and limits are not built; the
-plan is in [AGENTS.md](AGENTS.md).
+**Status:** `run` times two builds in turn and `compare` works on report files. `compare` can fail on
+[limits](#limits). Counts are not built; the plan is in [AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -155,6 +155,27 @@ These files don't name the machine's kind, so perf-report can't refuse two kinds
 compared with each other. When all of main's runs come before the change's, a machine that got busier in between looks
 like a slower change: in the test fixtures the same `seq 100000` is SLOWER for that reason. `run` takes the two in turn.
 
+### Limits
+
+Off unless you give a file of them ([example](docs/example-limits.json)):
+
+```bash
+perf-report compare --limits limits.json --main main-*.json --change change-*.json
+```
+
+```json
+{ "version": 1, "limits": [{ "name": "parse_large_file", "percent": 10 }] }
+```
+
+`name` is the metric's whole name, and `percent` how much worse it may get: up for a metric where lower is better, down
+for one where higher is. 0 allows no real slowdown. When a metric is SLOWER and the percentage printed for it is past its
+limit, a line says so and the exit code is 4. If main's median is 0, there is no percentage, and SLOWER is over any limit.
+
+No other verdict crosses a limit. CAN'T TELL never does: a line says that the limit wasn't checked, and the exit code
+stays 0, so look for it when too few runs or a noisy machine would hide a slowdown. A limit for a metric that isn't in
+the reports of both sides is an error (exit code 2), as it would check nothing. `run` takes no limits: keep its reports
+with `--out` and give them to `compare`.
+
 ### How often it is wrong
 
 The tests draw runs from six kinds of noise around a value of 100, from a fixed seed: a normal, a skewed one (a normal
@@ -207,9 +228,10 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | `compare` or `run` compared. Read the verdicts: "can't tell" and "not compared" are still 0 |
-| 2 | No answer: a file is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), of a format that isn't read, or too large; there are too many runs or none; one file or one run of Criterion is named twice; the files are of two tools; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; a run of `run` failed, took too long, printed no time, or printed other names or ran another program than the first; both sides ran one program where they should differ; its runs are too few to decide; or the command line is wrong |
+| 0 | `compare` or `run` compared, and no limit was crossed. Read the verdicts: "can't tell" and "not compared" are still 0 |
+| 2 | No answer: a file is missing, unreadable, broken (NaN, a negative time, two units for one name, an unknown version), of a format that isn't read, or too large; there are too many runs or none; one file or one run of Criterion is named twice; the files are of two tools; the values of one metric are too far apart in size to compare exactly (see [docs/statistics.md](docs/statistics.md)); no metric is in both sides; a run of `run` failed, took too long, printed no time, or printed other names or ran another program than the first; both sides ran one program where they should differ; its runs are too few to decide; the limits file is missing or broken, or names a metric that isn't compared; or the command line is wrong |
 | 3 | The runs are from different kinds of machine (`os`, `arch`, `cpu`, `cpus`, `memory_gib` make a kind) |
+| 4 | `compare --limits`: a metric is SLOWER by more than its limit. The report is printed as with 0 |
 
 ## License
 

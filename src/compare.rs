@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::import::{self, Format};
+use crate::limits::{Limit, Limits, Outcome};
 use crate::report::{Better, Machine, Report};
 use crate::stats::{self, Decision, MAX_RUNS, More, Range, Samples, Verdict};
 
@@ -200,15 +201,51 @@ fn collect(main: &Side, change: &Side) -> Result<BTreeMap<String, Series>, Failu
     Ok(series)
 }
 
-/// The report to print, and how many metrics the noise hid (`within` of [`compare`]).
+/// Refuses a limit for a metric that isn't compared.
+fn check_limited(limits: Option<&Limits>, both: &[(&String, &Series)]) -> Result<(), Failure> {
+    let mut all = limits.iter().flat_map(|limits| &limits.limits);
+    match all.find(|limit| !both.iter().any(|(name, _)| **name == limit.name)) {
+        None => Ok(()),
+        Some(limit) => Err(Failure::NoAnswer(format!(
+            "the limit for {:?} checks nothing: no metric of that name is in the reports of both main and the change",
+            limit.name
+        ))),
+    }
+}
+
+/// The line under a metric whose limit was crossed or couldn't be checked; empty for one that was kept.
+fn about_limit(limit: &Limit, outcome: Outcome, percent: Option<f64>) -> String {
+    let allowed = number(limit.percent);
+    match outcome {
+        Outcome::Kept => String::new(),
+        Outcome::Crossed => {
+            let worse = percent.map_or_else(|| "worse than main's median of 0".into(), |p| format!("{}% worse", number(p.abs())));
+            format!("    OVER ITS LIMIT: {worse}, and at most {allowed}% is allowed\n")
+        }
+        Outcome::CantTell => format!("    its limit of {allowed}% was not checked, as nobody can tell whether it moved\n"),
+    }
+}
+
+/// The exit code when a metric crossed its limit.
+const LIMIT_CROSSED: u8 = 4;
+
+/// The report to print, how many metrics the noise hid (`within` of [`compare`]), and how many crossed their limit.
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) hidden: usize,
+    pub(crate) crossed: usize,
+}
+
+impl Answer {
+    pub(crate) fn code(&self) -> u8 {
+        if self.crossed > 0 { LIMIT_CROSSED } else { 0 }
+    }
 }
 
 /// Compares the runs. With `within`, a metric is only "no real difference" when
 /// its interval shows that it moved by at most that percentage; when the noise could hide more, it is "can't tell".
-pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> Result<Answer, Failure> {
+/// A limit for a metric that isn't compared is no answer: it would have checked nothing.
+pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>, limits: Option<&Limits>) -> Result<Answer, Failure> {
     check_count("runs", "main", main.len())?;
     check_count("runs", "the change", change.len())?;
     let main = Side { name: "main", runs: main };
@@ -220,6 +257,7 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
     if both.is_empty() {
         return Err(Failure::NoAnswer("no metric is in the reports of both main and the change: nothing to compare".into()));
     }
+    check_limited(limits, &both)?;
     let samples: Vec<Samples> = both.iter().map(|(_, s)| Samples { main: &s.main, change: &s.change, better: s.better }).collect();
     let decisions = stats::decide(&samples).map_err(|i| {
         Failure::NoAnswer(format!("metric {:?}: the values span more orders of magnitude than can be compared exactly", both[i].0))
@@ -236,6 +274,7 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
     let _ = writeln!(out, "in brackets, its 95% confidence interval, for each metric alone");
     let mut counts = [0_usize; 5];
     let mut hidden_metrics = 0;
+    let (mut crossed, mut undecided) = (0, 0);
     for (name, s) in &series {
         let (Some(i), n_main, n_change) = (both.iter().position(|(n, _)| n == &name), s.main.len(), s.change.len()) else {
             let (only, n) = if s.main.is_empty() { ("the change", s.change.len()) } else { ("main", s.main.len()) };
@@ -247,6 +286,7 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
         let hidden = within.filter(|&limit| verdict == Verdict::NoRealDifference && !stats::rules_out_more_than(&samples[i], limit));
         let verdict = if hidden.is_some() { Verdict::CantTell } else { verdict };
         counts[verdict as usize] += 1;
+        let limit = limits.and_then(|limits| limits.of(name)).map(|limit| (limit, limit.judge(verdict, s.better, percent), percent));
         let unit = &s.unit;
         let signed = |percent: f64| format!("{}%", significant(percent, true));
         let range = range.map(|range| match range {
@@ -267,6 +307,11 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
             number(c.median),
             number(c.spread),
         );
+        if let Some((limit, outcome, percent)) = limit {
+            crossed += usize::from(outcome == Outcome::Crossed);
+            undecided += usize::from(outcome == Outcome::CantTell);
+            out.push_str(&about_limit(limit, outcome, percent));
+        }
         if other_way {
             let by = medians.percent().map_or_else(|| number(c.median - m.median), signed);
             let _ = writeln!(
@@ -296,7 +341,11 @@ pub(crate) fn compare(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> R
         counts[Verdict::CantTell as usize],
         counts[4],
     );
-    Ok(Answer { text: out, hidden: hidden_metrics })
+    if let Some(limits) = limits {
+        let kept = limits.limits.len() - crossed - undecided;
+        let _ = writeln!(out, "limits: {crossed} crossed, {kept} kept, {undecided} can't tell");
+    }
+    Ok(Answer { text: out, hidden: hidden_metrics, crossed })
 }
 
 /// What it would take to tell, for a metric with too few runs or too many ties.
@@ -353,7 +402,7 @@ mod tests {
     }
 
     fn within(main: Vec<Run>, change: Vec<Run>, within: Option<u8>) -> Result<String, Failure> {
-        super::compare(main, change, within).map(|answer| answer.text)
+        super::compare(main, change, within, None).map(|answer| answer.text)
     }
 
     fn run(file: &str, cpus: u32, metrics: &str) -> Run {
@@ -435,6 +484,45 @@ mod tests {
         assert!(out.contains("parse: NO REAL DIFFERENCE"), "{out}");
         let out = within(runs("main", &quiet(1.0)), runs("change", &quiet(1.1)), Some(5)).expect("compare");
         assert!(out.contains("parse: SLOWER"), "{out}");
+    }
+
+    fn limited(main: &[f64], change: &[f64], within: Option<u8>, limits: &str) -> Result<Answer, Failure> {
+        let limits = Limits::parse(format!(r#"{{"version":1,"limits":[{limits}]}}"#).as_bytes()).expect("limits");
+        super::compare(runs("main", main), runs("change", change), within, Some(&limits))
+    }
+
+    #[test]
+    fn a_slowdown_over_its_limit_has_its_own_code() {
+        let (main, change) = ([100.0, 101.0, 99.0, 100.5, 99.5], [110.0, 111.0, 109.0, 110.5, 109.5]);
+        let over = limited(&main, &change, None, r#"{"name":"parse","percent":5}"#).expect("compare");
+        assert_eq!((over.code(), over.crossed), (4, 1));
+        assert!(over.text.contains("% worse, and at most 5% is allowed"), "{}", over.text);
+        assert!(over.text.ends_with("limits: 1 crossed, 0 kept, 0 can't tell\n"), "{}", over.text);
+        let under = limited(&main, &change, None, r#"{"name":"parse","percent":20}"#).expect("compare");
+        assert_eq!(under.code(), 0);
+        assert!(under.text.contains("parse: SLOWER") && under.text.contains("limits: 0 crossed, 1 kept"), "{}", under.text);
+        let faster = limited(&change, &main, None, r#"{"name":"parse","percent":0}"#).expect("compare");
+        assert_eq!(faster.code(), 0, "{}", faster.text);
+    }
+
+    #[test]
+    fn cant_tell_never_crosses_a_limit() {
+        let any = r#"{"name":"parse","percent":0}"#;
+        // Too few runs, and noise that `within` says could hide a change.
+        let few = limited(&[100.0, 100.0], &[900.0, 900.0], None, any).expect("compare");
+        let noisy = limited(&[100.0, 90.0, 110.0, 95.0, 105.0], &[101.0, 91.0, 109.0, 96.0, 104.0], Some(5), any).expect("compare");
+        for answer in [few, noisy] {
+            assert_eq!(answer.code(), 0, "{}", answer.text);
+            assert!(answer.text.contains("CAN'T TELL") && answer.text.contains("limit of 0% was not checked"), "{}", answer.text);
+            assert!(answer.text.contains("limits: 0 crossed, 0 kept, 1 can't tell"), "{}", answer.text);
+        }
+    }
+
+    #[test]
+    fn a_limit_for_a_metric_that_is_not_compared_is_no_answer() {
+        let failure = limited(&[1.0], &[1.0], None, r#"{"name":"lexer","percent":5}"#).err().expect("no such metric");
+        assert_eq!(failure.code(), 2);
+        assert!(failure.message().contains("the limit for \"lexer\" checks nothing"), "{}", failure.message());
     }
 
     /// Issue #13: twenty runs each, one of them different, can never decide: it asked for 4 runs.
