@@ -109,7 +109,7 @@ impl Share {
     pub(crate) fn percent(self) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "rounded to be printed")]
         let (by, of) = (self.by as f64, self.of.abs() as f64);
-        (self.of != 0).then(|| by / of * 100.0)
+        (self.of != 0).then_some(by / of * 100.0)
     }
 }
 
